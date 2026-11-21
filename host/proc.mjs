@@ -297,10 +297,38 @@ function meminfo(kernel) {
   ].join("\n");
 }
 
+/// The mount table, because a guest that asks how much room it has reads this first: `df`, `findmnt`
+/// and `/etc/mtab` (a link here) all go through it. A guest has one filesystem, the root, and the
+/// directories a kernel answers itself; the space behind the root is the host directory's, which is
+/// what `statfs` answers and what `df` will print.
+const MOUNTS = [
+  ["/dev/root", "/", "ext2", "rw,relatime"],
+  ["proc", "/proc", "proc", "rw,nosuid,nodev,noexec,relatime"],
+  ["sysfs", "/sys", "sysfs", "rw,nosuid,nodev,noexec,relatime"],
+  ["tmpfs", "/dev", "tmpfs", "rw,nosuid,relatime,size=65536k"],
+  ["devpts", "/dev/pts", "devpts", "rw,nosuid,noexec,relatime,mode=620,ptmxmode=666"],
+  ["tmpfs", "/dev/shm", "tmpfs", "rw,nosuid,nodev,relatime"],
+];
+
+function mounts() {
+  return MOUNTS.map(([device, at, type, options]) => `${device} ${at} ${type} ${options} 0 0\n`).join("");
+}
+
+/// The same table in the longer form `findmnt` and libmount read when it is there, where the type
+/// and the source follow a `-` rather than sitting in front.
+function mountinfo() {
+  return MOUNTS.map(([device, at, type, options], i) => {
+    const parent = i === 0 ? 0 : 1;
+    return `${i + 20} ${parent} 8:${i + 1} / ${at} ${options} - ${type} ${device} ${options}\n`;
+  }).join("");
+}
+
 const FILES = {
   "/stat": stat,
   "/statm": statm,
   "/status": status,
+  "/mounts": mounts,
+  "/mountinfo": mountinfo,
   "/cmdline": (kernel) => {
     const list = argv(kernel);
     return list.length ? `${list.join("\0")}\0` : "";
@@ -314,6 +342,8 @@ const FILES = {
 
 const MACHINE = {
   "/proc/cpuinfo": cpuinfo,
+  "/proc/mountinfo": mountinfo,
+  "/proc/mounts": mounts,
   "/proc/stat": statCPU,
   "/proc/meminfo": meminfo,
   "/proc/uptime": () => `${process.uptime().toFixed(2)} ${Math.round(process.uptime() * 100)}.00\n`,
@@ -349,7 +379,7 @@ export function procLink(kernel, name) {
   return null;
 }
 
-const MACHINE_FILES = ["cpuinfo", "loadavg", "meminfo", "stat", "uptime", "version"];
+const MACHINE_FILES = ["cpuinfo", "loadavg", "meminfo", "mountinfo", "mounts", "stat", "uptime", "version"];
 const PROCESS_FILES = ["cmdline", "environ", "maps", "stat", "statm", "status"];
 const PROCESS_LINKS = ["cwd", "exe", "root"];
 

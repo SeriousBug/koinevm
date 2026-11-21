@@ -2066,6 +2066,29 @@ export class Kernel {
       return [BigInt(n), 0];
     });
 
+    // The CPU a thread is on, which is the first one and stays the first one: glibc asks through
+    // `rseq` when it can and through `getcpu` when it cannot, and a libc that is told there is no
+    // `rseq` falls back on every one of its allocation paths.
+    this.on(168, (k, cpu, node) => {
+      if (cpu !== 0n && !k.put32(cpu, 0)) return k.fail(EFAULT);
+      if (node !== 0n && !k.put32(node, 0)) return k.fail(EFAULT);
+      return [0n, 0];
+    });
+    this.on(293, (k, at, len, flags) => {
+      if (Number(flags) & ~1) return k.fail(EINVAL);
+      if (Number(flags) & 1) {
+        k.rseq = null; // unregister
+        return [0n, 0];
+      }
+      if (Number(len) < 32) return k.fail(EINVAL);
+      // The struct is the thread's own, and a kernel fills in the two CPU ids it reads from it. The
+      // session never moves a thread to another CPU and never preempts a critical section, so the
+      // ids stay zero and no sequence is ever restarted.
+      if (!k.put(at, Buffer.alloc(32))) return k.fail(EFAULT);
+      k.rseq = k.addr(at);
+      return [0n, 0];
+    });
+
     // A signal number of zero asks whether a process is there, and a disposition of its own decides
     // what the rest do: an ignored signal is nothing, and a caught one is recorded here and never
     // run, because a handler is guest code this kernel has no way to enter.
