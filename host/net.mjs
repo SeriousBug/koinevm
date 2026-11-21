@@ -353,7 +353,9 @@ class Datagram {
         // The answer is the one the guest's `connect` returns: a program that sorts addresses
         // decides what it can reach by whether this call succeeded, not by what arrives later.
         if (errno) {
-          this.error = -errno;
+          // The field holds the errno the way a kernel does, positive: `recv` negates it on the way
+          // out, and `SO_ERROR` hands it back as the guest reads one.
+          this.error = errno;
           this.peer = null;
         }
         this.net.notify();
@@ -634,7 +636,7 @@ class Stream {
       .then((errno) => {
         if (errno) {
           this.state = "failed";
-          this.error = -errno;
+          this.error = errno;
           this.net.notify();
           return errno;
         }

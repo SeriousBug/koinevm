@@ -582,6 +582,21 @@ export class Kernel {
       return [BigInt(closed), 0];
     });
 
+    // Every descriptor in a range, which is how a program about to `exec` gets rid of the ones it
+    // does not mean to pass on: ssh closes everything above stderr before it starts a session.
+    this.on(436, (k, first, last, flags) => {
+      const lo = Number(first);
+      const hi = Number(last);
+      const mode = Number(flags);
+      if (lo > hi || mode & ~4) return k.fail(EINVAL);
+      for (const fd of [...k.files.map.keys()]) {
+        if (fd < lo || fd > hi) continue;
+        if (mode & 4) k.files.map.get(fd).cloexec = true;
+        else k.files.close(fd);
+      }
+      return [0n, 0];
+    });
+
     this.on(23, (k, fd) => [BigInt(k.files.dup(Number(fd), 0, false)), 0]); // dup
 
     // ---- changing the tree, which is what unpacking a package is made of
