@@ -1232,7 +1232,8 @@ pub fn translate(
     }
     let mut instructions = 0usize;
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
+    let (bodies, failed, handed) =
+        emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "module");
     let mut region_func_ids = Vec::new();
     for (region, body) in regions.iter().zip(bodies) {
         instructions += region.blocks.iter().map(|b| b.insns.len()).sum::<usize>();
@@ -2608,20 +2609,22 @@ fn region_body(
     layout: &Layout,
     ids: &Ids,
     unsupported: &mut Vec<(u64, String)>,
-) -> Result<(Func, BTreeSet<u64>), String> {
+) -> Result<(Func, BTreeSet<u64>, Exits), String> {
     let mut first = Vec::new();
-    match RegionEmitter::new(region, layout, ids, &mut first).emit() {
-        Ok(body) => {
+    let mut exits = Exits::default();
+    match RegionEmitter::new(region, layout, ids, &mut first, &mut exits).emit() {
+        Ok((body, pcs)) => {
             unsupported.extend(first);
-            Ok(body)
+            Ok((body, pcs, exits))
         }
         Err(_) if !layout.allow_undefined => {
             let lenient = Layout { allow_undefined: true, ..*layout };
             let mut second = Vec::new();
-            match RegionEmitter::new(region, &lenient, ids, &mut second).emit() {
-                Ok(body) => {
+            let mut exits = Exits::default();
+            match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits).emit() {
+                Ok((body, pcs)) => {
                     unsupported.extend(second);
-                    Ok(body)
+                    Ok((body, pcs, exits))
                 }
                 Err(e) => {
                     unsupported.extend(second);
@@ -2660,17 +2663,20 @@ fn emit_regions(
     ids: &Ids,
     ty_region: u32,
     unsupported: &mut Vec<(u64, String)>,
+    what: &str,
 ) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>) {
     let mut bodies = Vec::with_capacity(regions.len());
     let mut failed = Vec::with_capacity(regions.len());
     let mut handed = BTreeSet::new();
+    let mut exits = Exits::default();
     for region in regions {
         let entry = region.blocks[0].addr;
         match region_body(region, layout, ids, unsupported) {
-            Ok((body, pcs)) => {
+            Ok((body, pcs, counted)) => {
                 bodies.push(body);
                 failed.push(false);
                 handed.extend(pcs);
+                exits += counted;
             }
             Err(e) => {
                 unsupported.push((entry, e));
@@ -2678,6 +2684,9 @@ fn emit_regions(
                 failed.push(true);
             }
         }
+    }
+    if std::env::var_os("KOINEVM_EXITS").is_some() {
+        exits.print(what);
     }
     (bodies, failed, handed)
 }
@@ -2691,6 +2700,49 @@ fn unaddressed(why: &str) -> &str {
     }
 }
 
+/// What each region exit site came from. Every one of them shuffles the register file through the
+/// dispatcher, and each cause is a different fix, so a run says how much of the shuffle is which:
+/// `KOINEVM_EXITS=1` prints the totals of the module being translated.
+#[derive(Default, Clone, Copy)]
+struct Exits {
+    /// A `bl` or `blr`, handing the callee to the dispatcher.
+    call: u64,
+    /// A `ret`, or a register `br`, handing back whatever x30 holds.
+    ret: u64,
+    /// A branch, or a block's fallthrough, whose target another region owns.
+    branch: u64,
+    syscall: u64,
+    poll: u64,
+}
+
+impl std::ops::AddAssign for Exits {
+    fn add_assign(&mut self, o: Self) {
+        self.call += o.call;
+        self.ret += o.ret;
+        self.branch += o.branch;
+        self.syscall += o.syscall;
+        self.poll += o.poll;
+    }
+}
+
+impl Exits {
+    fn total(&self) -> u64 {
+        self.call + self.ret + self.branch + self.syscall + self.poll
+    }
+
+    fn print(&self, what: &str) {
+        eprintln!(
+            "exits {what}: {} sites, call {}, ret {}, branch {}, syscall {}, poll {}",
+            self.total(),
+            self.call,
+            self.ret,
+            self.branch,
+            self.syscall,
+            self.poll
+        );
+    }
+}
+
 struct RegionEmitter<'a> {
     f: Func,
     region: &'a Region,
@@ -2700,6 +2752,7 @@ struct RegionEmitter<'a> {
     /// Every pc this region hands the dispatcher: what it returns, and the return addresses a `ret`
     /// produces. Each one needs a dispatch slot, and a block that is not here needs none.
     handed: BTreeSet<u64>,
+    exits: &'a mut Exits,
     open: u32,
     cur_pc: u64,
     /// Whether the instruction being emitted is a 64-bit vector form, whose destination keeps the
@@ -2713,6 +2766,7 @@ impl<'a> RegionEmitter<'a> {
         layout: &'a Layout,
         ids: &'a Ids,
         unsupported: &'a mut Vec<(u64, String)>,
+        exits: &'a mut Exits,
     ) -> Self {
         let mut f = Func::new(ids.ty_region);
         f.locals = vec![
@@ -2725,6 +2779,7 @@ impl<'a> RegionEmitter<'a> {
             ids,
             unsupported,
             handed: BTreeSet::new(),
+            exits,
             open: 0,
             cur_pc: 0,
             narrow: false,
@@ -2957,6 +3012,7 @@ impl<'a> RegionEmitter<'a> {
             let depth = self.open - 1;
             self.f.br(depth);
         } else {
+            self.exits.branch += 1;
             self.emit_return_const(target);
         }
     }
@@ -2978,6 +3034,7 @@ impl<'a> RegionEmitter<'a> {
     /// the host answers it with a pc of its own choosing.
     fn poll(&mut self, target: u64) {
         // The run stops here and the host resumes at the target, which the dispatcher is then given.
+        self.exits.poll += 1;
         self.handed.insert(target);
         self.f.lg(L_POLL);
         self.f.i32c(1);
@@ -3017,6 +3074,7 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::Bl { offset } => {
                 let t = (addr as i64 + offset) as u64;
+                self.exits.call += 1;
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
@@ -3065,8 +3123,12 @@ impl<'a> RegionEmitter<'a> {
                 self.emit_jump(t);
                 self.close_if();
             }
-            Insn::Br { rn } | Insn::Ret { rn } => self.emit_return_reg(rn),
+            Insn::Br { rn } | Insn::Ret { rn } => {
+                self.exits.ret += 1;
+                self.emit_return_reg(rn)
+            }
             Insn::Blr { rn } => {
+                self.exits.call += 1;
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
@@ -3074,6 +3136,7 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::Svc => {
                 // The host resumes the process at the instruction after the call.
+                self.exits.syscall += 1;
                 self.handed.insert(addr + 4);
                 // The host side reports which instruction called it, which is how a failing
                 // syscall is traced back to the guest code that asked for it.
@@ -8062,7 +8125,8 @@ pub fn translate_page(
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
+    let (bodies, failed, handed) =
+        emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "page");
     let mut out_regions = Vec::new();
     for (i, (region, body)) in regions.iter().zip(bodies).enumerate() {
         let id = m.add_func(ty_region);

@@ -8,7 +8,8 @@
 # produced it, so a repeat run is only the run itself and a rebuild costs a translation.
 #
 # `KOINEVM_TRACK_SLOTS=1` translates with a table that records which entries the run dispatches to,
-# and `KOINEVM_CENSUS=1` prints that census when the run ends.
+# and `KOINEVM_CENSUS=1` prints that census when the run ends. `KOINEVM_EXITS=1` counts the exit
+# sites of every module translated, by kind: the translation writes them to its log.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 

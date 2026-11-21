@@ -167,13 +167,34 @@ those pages are generated code and already go through the lazy path.
 
 Every pc a region hands over costs the 65 wasm values the ABI passes: 33 `local.get` for the integer
 file, 32 for the vector file, then the next pc and a `return`, about 135 bytes at every exit site.
-Over a whole image that is 10.2 MB of git's 61 MB and 64.9 MB of gh's 336 MB: after the instructions
-themselves, which are 84% of the module, calls and returns are where the bytes go.
+`KOINEVM_EXITS=1` counts the sites by what made them, over the module and over each page module the
+run translated:
+
+| | python3 | git |
+|---|---:|---:|
+| poll, from a backward branch | 73,007 | 42,082 |
+| call, from `bl` or `blr` | 63,489 | 63,592 |
+| `ret` | 11,021 | 8,707 |
+| branch or fallthrough into another region | 10,813 | 7,847 |
+| `svc` | 395 | 247 |
+| total | 158,725 | 122,475 |
+
+Calls are not the biggest source, polls are. Every backward branch opens with a budget check whose
+exit sits inside an `if`, and the shuffle inside it costs 212 bytes a site: python3 translated with
+polls left out is 54.4 MB against 66.1 MB with them.
+
+Those 135 bytes are the same 65 instructions at every site, so they can be hoisted out of the exit
+sites and into the region. A region that keeps its next pc in a local can `br` to one tail at the end
+of the function, and the tail does the 65 `local.get`s once. python3's own module has 7,709 regions
+and 125,628 exit sites, so the tail would take about 14 MB of its 66.1 MB, and 13 MB of git's 61.4
+MB, with no change to the ABI, to the table, or to what a run executes.
 
 A `return_call_indirect` straight to the next region would not save those bytes, because a tail call
 pushes its arguments in the caller too. What would is a signature that carries fewer registers, which
 needs several region types and a dispatch word that names one, or leaving the guest's state in linear
-memory, which costs a load and a store per instruction instead.
+memory, which costs a load and a store per instruction instead. Both are worth less than the tail:
+`global.get` of a mutable global costs about twice `local.get`, measured at 0.185 ns against 0.093
+ns per guest instruction in a register-only loop.
 
 ## What it costs, and what stops bun
 
