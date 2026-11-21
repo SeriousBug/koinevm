@@ -301,6 +301,7 @@ export class Files {
   /// is a file that does not exist.
   resolve(guestPath, follow = true) {
     if (!this.rootfs) return -ENOENT;
+    if (guestPath === "") return -ENOENT;
     if (guestPath.includes("\0")) return -ENOENT;
     const queue = this.guestPath(guestPath).split("/").filter((p) => p !== "" && p !== ".");
     const done = [];
@@ -406,6 +407,10 @@ export class Files {
   /// A `*at` call's path: an absolute one is the guest's root, a relative one is the directory
   /// descriptor it was given, which is either the process's own directory or an open one.
   resolveAt(name, dirfd, follow = true) {
+    // A name of no characters names nothing, whatever the directory it is relative to: a kernel
+    // answers `ENOENT`, and a shell writes `test -x "$missing"` often enough that reading it as the
+    // directory would make every unset variable look like an executable.
+    if (name === "") return -ENOENT;
     // A descriptor is a 32-bit int in the ABI, and AT_FDCWD arrives as -100 in whichever width the
     // caller used for it.
     const fd = Number(BigInt.asIntN(32, BigInt(dirfd)));
@@ -736,7 +741,7 @@ export class Files {
       if ((flags & O_CREAT) && (flags & O_EXCL) && fs.existsSync(host)) return -EEXIST;
       if ((flags & O_CREAT) && !fs.existsSync(host)) {
         fs.mkdirSync(path.dirname(host), { recursive: true });
-        fs.writeFileSync(host, Buffer.alloc(0), { mode: this.mask(mode || 0o666) });
+        fs.writeFileSync(host, Buffer.alloc(0), { mode: this.hostMode(this.mask(mode || 0o666), false) });
       }
       const st = fs.statSync(host);
       tracePath("open", host, 0);
@@ -1258,11 +1263,23 @@ export class Files {
     return (mode & 0o7777) & ~this.umask;
   }
 
+  /// What the host file's mode becomes, which is the guest's with what its owner needs added. The
+  /// guest's root may read and write a file whose mode says nobody can - `groupadd` writes
+  /// `/etc/group+` with no owner bits and then opens it again - and the host's user may not. A
+  /// directory needs the search bit to be entered, a file the two owner bits to be read and written.
+  ///
+  /// The guest sees this mode back, because the tree's metadata is the host's. So a file the guest
+  /// chmods to `000` reads back as `600`. That costs a `ls -l` that disagrees and buys every
+  /// program that writes a file, closes it and writes it again.
+  hostMode(mode, dir) {
+    return (mode & 0o7777) | (dir ? 0o700 : 0o600);
+  }
+
   mkdir(name, dirfd, mode) {
     const host = this.resolveAt(name, dirfd, false);
     if (host < 0) return host;
     try {
-      fs.mkdirSync(host, { mode: this.mask(mode) | 0o700 });
+      fs.mkdirSync(host, { mode: this.hostMode(this.mask(mode), true) });
       tracePath("mkdir", host, "ok");
       return 0;
     } catch (e) {
@@ -1340,8 +1357,9 @@ export class Files {
     try {
       // Linux has no way to set a symbolic link's own mode, so the form that refuses to follow one
       // changes the file behind it and does nothing at all to the link.
-      if (!follow && fs.lstatSync(host).isSymbolicLink()) return 0;
-      fs.chmodSync(host, mode & 0o7777);
+      const st = fs.lstatSync(host);
+      if (!follow && st.isSymbolicLink()) return 0;
+      fs.chmodSync(host, this.hostMode(mode, st.isDirectory()));
       return 0;
     } catch (e) {
       return fromErrno(e, -EPERM);
@@ -1353,7 +1371,7 @@ export class Files {
     if (!entry) return -EBADF;
     if (!entry.host) return 0;
     try {
-      fs.chmodSync(entry.host, mode & 0o7777);
+      fs.chmodSync(entry.host, this.hostMode(mode, fs.lstatSync(entry.host).isDirectory()));
       return 0;
     } catch (e) {
       return fromErrno(e, -EPERM);
