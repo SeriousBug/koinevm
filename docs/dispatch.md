@@ -73,9 +73,9 @@ python3 92,474 of 204,559, for bun 1,531,546 of 4,211,728. A pc with no slot is 
 lookup misses and the pc takes the fallback described below.
 
 The table is two slots per entry, rounded up to a power of two, because it is open-addressed and the
-probes have to be short. By that rule bun asks for 2^22 slots, 64 MB of a 1.37 GB module, and gh for
-2^20, 16 MB of 336 MB (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
-Before entries were counted rather than blocks, those two were 268 MB and 33 MB.
+probes have to be short. By that rule bun asks for 2^22 slots, 64 MiB of a 1.37 GB module, and gh for
+2^20, 16 MiB of 336 MB (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
+Before entries were counted rather than blocks, those two were 2^24 and 2^21, 256 MiB and 32 MiB.
 
 ## Growing it
 
@@ -143,16 +143,15 @@ memory, which costs a load and a store per instruction instead.
 
 V8 refuses any module over 1 GiB, measured: `buffer source exceeds
 maximum size of 1073741824`, and 800 MB compiles while 1.6 GB does not load at all. It also caps a
-module at 1,000,000 functions, which is one per region. At 80 bytes of wasm per instruction, bun's
-21M instructions are about 1.6 GB of code, so a whole-image translation of bun cannot exist whatever
-the table holds. `biome` fails at `new WebAssembly.Module` for what looks like the same reason.
+module at 1,000,000 functions, which is one per region. `biome` fails at `new WebAssembly.Module` for
+what looks like the same reason.
 
 bun translates in 9 seconds into a 1.37 GB module, 17,535,343 instructions in 85,910 regions,
 against a `.text` of 20,989,529 words. Before a block belonged to one region the same translation
 was 3.43 GB and 46,077,209 instructions, 2.2x the words the image holds, because a pointer entry
-inside a function made the discovery walk re-emit the rest of that function. The code is 1.19 GB of
-what is left: still over the limit, so the whole-image path cannot carry bun however small the table
-gets.
+inside a function made the discovery walk re-emit the rest of that function. Code is 1.19 GB of what
+is left, 68 bytes per instruction: still over the limit, so the whole-image path cannot carry bun
+however small the table gets.
 
 The way through that is the mechanism the host already uses for a library the guest jumps into:
 translate the entry page, then every other page the first time control reaches it. Blocks, slots,
@@ -161,6 +160,7 @@ The cost is one page translation per page reached, which is why the whole-image 
 images that fit comfortably inside the module limit.
 
 Compilation follows module bytes on V8, measured on this machine: `new WebAssembly.Module` takes
-0.4 ms per MB when it decodes and defers the bodies, and 5 ms per MB with `--no-wasm-lazy-compilation`
-(186 ms and 2.3 s for gh's 458 MB). Halving a module's bytes halves the wait, and the percent of it
-that was a copy of code the image already held is the percent of the wait that is gone.
+0.36 ms per MB when it decodes and defers the bodies, and 4.5 ms per MB with
+`--no-wasm-lazy-compilation`. gh's 480 MB took 186 ms and 2.3 s before its blocks stopped being
+copied and 335 MB takes 121 ms and 1.5 s now, so the wait follows the module: what was a copy of code
+the image already held was a third of the startup.
