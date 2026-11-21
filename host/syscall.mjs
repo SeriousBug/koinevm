@@ -728,6 +728,14 @@ export class Kernel {
       return [BigInt(writeBytes(k, Number(fd), Buffer.from(bytes))), 0];
     });
 
+    // A write at an offset, which is how a database writes one page of a file without seeking:
+    // `sqlite3` opens its file this way and treats a missing call as it does a read-only disk.
+    this.on(68, (k, fd, buf, count, off) => {
+      const bytes = k.read(buf, Math.min(Number(count), 0x7ffff000));
+      if (bytes === null) return k.fail(EFAULT);
+      return [BigInt(k.files.pwrite(Number(fd), Buffer.from(bytes), Number(BigInt.asIntN(64, off)))), 0];
+    });
+
     // `signalfd4`: a descriptor a program reads its signals from instead of installing a handler.
     // `script` waits for its child that way, so that the signal's own data comes with it.
     this.on(74, (k, fd, mask, sizemask, flags) => {

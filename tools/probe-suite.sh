@@ -16,11 +16,16 @@ list=${KOINEVM_TOOL_LIST:-tests/tools.txt}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+now() { perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000'; }
+began=$(now)
 pass=0
 fail=0
 skip=0
 passes=()
 failures=()
+
+total=$(grep -cve '^#' -e '^$' -e '^setup ' "$list")
+count=0
 
 want=("$@")
 matches() {
@@ -52,21 +57,29 @@ while IFS= read -r line; do
     esac
     if [[ ! -e rootfs/debian$prog ]]; then
         skip=$((skip + 1))
-        printf 'SKIP %s\n' "$prog"
+        printf '%3s/%-3s %-58s skip\n' "$count" "$total" "$prog"
         continue
     fi
+    # The progress line is printed before the next probe starts, because a suite that says nothing
+    # for fifteen minutes cannot be told from one that is stuck.
+    count=$((count + 1))
+    started=$(now)
     out=$(tools/probe.sh $flag "$prog" ${args[@]+"${args[@]}"} 2>&1)
     summary=$(grep -h "^guest" <<< "$out" | sed 's/^guest  //')
+    text=$(printf '%s' "${line#* }" | cut -c1-58)
     if grep -q "^PASS" <<< "$out"; then
         pass=$((pass + 1))
-        passes+=("$(printf '%-52s %s' "${line#* }" "$summary")")
+        passes+=("$(printf '%-56s %s' "${line#* }" "$summary")")
+        printf '%3s/%-3s %-58s pass %5sms\n' "$count" "$total" "$text" "$(( $(now) - started ))"
     else
         fail=$((fail + 1))
         failures+=("$line")
         printf '%s\n' "$out" > "$work/fail.$fail"
+        printf '%3s/%-3s %-58s FAIL %5sms\n' "$count" "$total" "$text" "$(( $(now) - started ))"
     fi
 done < "$list"
 
+echo
 if [[ ${#passes[@]} -gt 0 ]]; then
     echo "== pass"
     printf '%s\n' ${passes[@]+"${passes[@]}"}

@@ -108,3 +108,73 @@ shell mkdir -p /tmp/probe-src && printf 'int f(void){return 42;}\n' > /tmp/probe
 # --- the network
 loose /usr/bin/curl -sS https://example.com -o /dev/null -w %{http_code}
 exact /usr/bin/curl -sS file:///etc/hostname
+
+# --- git
+exact /usr/bin/git --version
+shell rm -rf /tmp/g && mkdir /tmp/g && cd /tmp/g && git init -q && printf 'one\n' > a.txt && git add a.txt && GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git -c user.name=a -c user.email=a@b commit -qm one && printf 'two\n' >> a.txt && git -c user.name=a -c user.email=a@b commit -qam two && git log --format='%s %ad' --date=short
+shell rm -rf /tmp/g2 && git clone -q /tmp/g /tmp/g2 && cd /tmp/g2 && git log --oneline | wc -l
+shell cd /tmp/g && git status --porcelain && git diff --stat && echo clean
+shell cd /tmp/g && git gc -q && git fsck --no-progress 2>&1 | head -3 && echo fsck-done
+shell cd /tmp/g && git rev-parse HEAD && git cat-file -p HEAD | head -3
+shell cd /tmp/g && git ls-files -s
+
+# --- ripgrep
+exact /usr/bin/rg --version
+shell rg -c . /etc/services
+shell rg -n 'localhost' /etc/hosts
+shell rg -l --sort path 'BEGIN' /etc/ssl/openssl.cnf
+shell rg -t json -c . /usr/lib/python3.11/json/__init__.py
+
+# --- jq
+exact /usr/bin/jq --version
+shell echo '{"a":[1,2],"b":null}' | jq -c '.a'
+shell printf '{"x":1}\n{"x":2}\n' | jq -s 'map(.x) | add'
+shell jq -n --arg n v '{k:$n}'
+
+# --- compressors, the heavier ones
+shell xz -9c /etc/services | sha256sum
+shell tar -cJf /tmp/probe.txz /etc/hostname && tar -tJf /tmp/probe.txz
+shell zstd -19 -c /etc/services | sha256sum
+shell zstd -q -f -o /tmp/probe.zst /etc/services && zstd -dc /tmp/probe.zst | sha256sum
+shell rm -f /tmp/probe.zip && zip -q -j /tmp/probe.zip /etc/hostname && unzip -l /tmp/probe.zip | tail -3
+shell unzip -p /tmp/probe.zip | sha256sum
+shell rm -f /tmp/probe.7z && 7z a -bd /tmp/probe.7z /etc/hostname > /dev/null && 7z l -bd /tmp/probe.7z | tail -4
+shell 7z x -so /tmp/probe.7z /etc/hostname 2> /dev/null | sha256sum
+
+# --- the process table
+exact /usr/bin/ps --version
+loose /usr/bin/ps -ef
+loose /usr/bin/ps aux
+loose /usr/bin/free -m
+loose /usr/bin/vmstat
+loose /usr/bin/top -b -n1
+loose /usr/bin/uptime
+loose /usr/bin/pgrep -a bash
+loose /usr/bin/pstree
+exact /usr/bin/htop --version
+exact /usr/bin/w -h
+
+# --- sqlite
+shell rm -f /tmp/pp1.db && sqlite3 /tmp/pp1.db 'create table t(a,b); insert into t values(1,2),(3,4); select a+b from t;'
+exact /usr/bin/sqlite3 -version
+shell rm -f /tmp/pp2.db && sqlite3 /tmp/pp2.db 'create table t(a); begin; insert into t values(5),(6); commit; select count(*), sum(a) from t;'
+shell rm -f /tmp/pp3.db && sqlite3 /tmp/pp3.db 'create table t(a); insert into t values(1),(2);' && sqlite3 /tmp/pp3.db .dump | sha256sum
+shell sqlite3 :memory: 'create table x(a); create index i on x(a); explain query plan select * from x where a=1;'
+
+# --- ssh, the parts that do not need a server
+exact /usr/bin/ssh -Q key
+exact /usr/bin/ssh -Q cipher
+# a key is random, so what is compared is its shape and the pair it makes with its parts
+shell rm -rf /tmp/ssh && mkdir -p /tmp/ssh && ssh-keygen -t ed25519 -N '' -C probe -f /tmp/ssh/id -q && ls -l /tmp/ssh/id | cut -d' ' -f1 && ssh-keygen -l -f /tmp/ssh/id.pub | awk '{print $1}' && [ "$(cut -d' ' -f1,2 /tmp/ssh/id.pub)" = "$(ssh-keygen -y -f /tmp/ssh/id)" ] && echo pair-ok
+shell ssh-keygen -y -f /tests/guest/ssh_probe_key | cut -c1-40
+shell ssh-keygen -lf /tests/guest/ssh_probe_key.pub | cut -d' ' -f1,2
+shell ssh-keygen -y -f /tests/guest/ssh_probe_key | ssh-keygen -lf - | cut -d' ' -f1,2
+
+# --- wget, file, rsync
+exact /usr/bin/wget --version
+exact /usr/bin/file /bin/true
+exact /usr/bin/file /etc/hostname
+exact /usr/bin/file /etc
+shell rm -rf /tmp/rs && mkdir -p /tmp/rs && rsync -a /etc/hostname /usr/share/common-licenses/GPL-2 /tmp/rs/ && ls /tmp/rs
+shell rm -rf /tmp/rs2 && rsync -a --stats /usr/share/common-licenses /tmp/rs2 2>&1 | grep -E 'Number of (files|created|regular)'
+shell rm -rf /tmp/rs3 && mkdir /tmp/rs3 && rsync -a --delete -e true /usr/share/common-licenses/ /tmp/rs3/ && find /tmp/rs3 -type f | wc -l

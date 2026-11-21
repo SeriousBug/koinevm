@@ -326,6 +326,69 @@ function mountinfo() {
   }).join("");
 }
 
+/// The counters `vmstat` reads: the pages paged in and out, the faults, and how many pages are
+/// free. A guest has no swap and its faults are the page table's, so the ones that never move stay
+/// zero and the free count is what the address space can still hand out.
+function vmstat(kernel) {
+  const { free } = kernel.space.capacity();
+  return [
+    `nr_free_pages ${Math.round(Number(free) / 4096)}`,
+    "nr_inactive_anon 0",
+    "nr_active_anon 0",
+    "nr_inactive_file 0",
+    "nr_active_file 0",
+    "nr_unevictable 0",
+    "nr_mlock 0",
+    "nr_anon_pages 0",
+    "nr_mapped 0",
+    "nr_file_pages 0",
+    "nr_dirty 0",
+    "nr_writeback 0",
+    "nr_slab_reclaimable 0",
+    "nr_slab_unreclaimable 0",
+    "nr_page_table_pages 0",
+    "nr_kernel_stack 0",
+    "nr_unstable 0",
+    "nr_bounce 0",
+    "nr_vmscan_write 0",
+    "nr_writeback_temp 0",
+    "nr_shmem 0",
+    "numa_hit 0",
+    "numa_miss 0",
+    "numa_foreign 0",
+    "numa_interleave 0",
+    "numa_local 0",
+    "numa_other 0",
+    "pgpgin 0",
+    "pgpgout 0",
+    "pswpin 0",
+    "pswpout 0",
+    "pgalloc_dma 0",
+    "pgalloc_normal 0",
+    "pgfree 0",
+    "pgactivate 0",
+    "pgdeactivate 0",
+    "pgfault 0",
+    "pgmajfault 0",
+    "pgrefill_dma 0",
+    "pgrefill_normal 0",
+    "pgsteal_dma 0",
+    "pgsteal_normal 0",
+    "pgscan_kswapd_dma 0",
+    "pgscan_kswapd_normal 0",
+    "pgscan_direct_dma 0",
+    "pgscan_direct_normal 0",
+    "pginodesteal 0",
+    "slabs_scanned 0",
+    "kswapd_steal 0",
+    "kswapd_inodesteal 0",
+    "pageoutrun 0",
+    "allocstall 0",
+    "pgrotated 0",
+    "",
+  ].join("\n");
+}
+
 const FILES = {
   "/stat": stat,
   "/statm": statm,
@@ -348,6 +411,7 @@ const MACHINE = {
   "/proc/mountinfo": mountinfo,
   "/proc/mounts": mounts,
   "/proc/stat": statCPU,
+  "/proc/vmstat": vmstat,
   "/proc/meminfo": meminfo,
   "/proc/uptime": () => `${process.uptime().toFixed(2)} ${Math.round(process.uptime() * 100)}.00\n`,
   "/proc/version": () => `Linux version ${RELEASE} (koinevm@localhost) (gcc (Debian 12.2.0-14) 12.2.0) ${VERSION} SMP\n`,
@@ -382,7 +446,7 @@ export function procLink(kernel, name) {
   return null;
 }
 
-const MACHINE_FILES = ["cpuinfo", "loadavg", "meminfo", "mountinfo", "mounts", "stat", "uptime", "version"];
+const MACHINE_FILES = ["cpuinfo", "loadavg", "meminfo", "mountinfo", "mounts", "stat", "uptime", "version", "vmstat"];
 const PROCESS_FILES = ["cmdline", "environ", "maps", "stat", "statm", "status"];
 const PROCESS_LINKS = ["cwd", "exe", "root"];
 

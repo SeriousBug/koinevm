@@ -976,6 +976,23 @@ export class Files {
     return this.bytes(entry, off, len);
   }
 
+  /// A write at an offset, which leaves the descriptor's own position where it was: a database
+  /// writes one page of its file this way rather than seeking and reading back.
+  pwrite(fd, data, off) {
+    const entry = this.map.get(fd);
+    if (!entry) return -EBADF;
+    if (entry.kind !== "file") return -ESPIPE;
+    if (!entry.desc.writable) return -EBADF;
+    if (off < 0) return -EINVAL;
+    try {
+      const n = fs.writeSync(this.handleOf(entry), data, 0, data.length, off);
+      entry.size = Math.max(entry.size ?? 0, off + n);
+      return n;
+    } catch (e) {
+      return fromErrno(e, -EIO);
+    }
+  }
+
   /// The entries of a directory descriptor, read once: a program reads them until it has seen every
   /// name, and the inode and type a listing shows come from the host's own metadata.
   dirEntries(entry) {
