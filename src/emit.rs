@@ -438,6 +438,30 @@ fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>,
             }
         }
     }
+    // `blocks` counts what the regions hold, and two regions can hold the same start, so it is only
+    // an upper bound: the table is narrowed to the width the entries actually in it need.
+    let need = (live * 2).next_power_of_two().max(TABLE_MIN_SLOTS);
+    if need < slots {
+        let mask = (need - 1) as u32;
+        let mut narrow = vec![0u8; (need * TABLE_SLOT) as usize];
+        for at in (0..table.len()).step_by(TABLE_SLOT as usize) {
+            let tag = u64::from_le_bytes(table[at + 8..at + 16].try_into().unwrap());
+            if tag == 0 {
+                continue;
+            }
+            let mut slot = ((tag - 1) & mask as u64) as usize;
+            loop {
+                let to = slot * TABLE_SLOT as usize;
+                if u64::from_le_bytes(narrow[to + 8..to + 16].try_into().unwrap()) == 0 {
+                    narrow[to..to + 4].copy_from_slice(&table[at..at + 4]);
+                    narrow[to + 8..to + 16].copy_from_slice(&table[at + 8..at + 16]);
+                    break;
+                }
+                slot = (slot + 1) & mask as usize;
+            }
+        }
+        return Ok((narrow, mask, live));
+    }
     Ok((table, mask, live))
 }
 

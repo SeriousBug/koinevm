@@ -46,14 +46,18 @@ Two instructions per block. Every conditional adds two starting points, the plac
 place after it, and every call adds its target and its return address.
 
 The table is two slots per block, rounded up to a power of two, because it is open-addressed and the
-probes have to be short. bun asks for 2^25 slots, which is the 512 MiB arena exactly. For scale, gh
-is 5,066,681 instructions in 39,096 regions and takes a 2^22-slot table, 64 MiB of its 504 MB
-module (390 MB of code and 91 MB of data, 77 bytes of wasm per guest instruction).
+probes have to be short. By that rule bun asks for 2^25 slots, which is the 512 MiB arena exactly,
+though the entries it holds fit half of that. For scale, gh is 5,066,681 instructions in 39,096
+regions and takes a 2^22-slot table, 64 MiB of its 504 MB module (390 MB of code and 91 MB of data,
+77 bytes of wasm per guest instruction).
 
 Two regions can hold the same start, when one reaches an address across its bounds and another
 begins there, and that used to take two slots: `git` held 237,262 entries for 172,561 distinct
 addresses, `python3` 6,428 of its 210,987, `/bin/cat` 1,314 of 9,431. The entry is now one slot, and
-when one of the two regions could only trap the other one keeps it.
+when one of the two regions could only trap the other one keeps it. Because the block count is only
+an upper bound on the entries, a table that comes out narrower than its allocation is rebuilt at the
+width it needs before it is emitted: bun's 10,548,016 block starts are 4,211,728 addresses, and its
+table is 2^24 slots rather than the 2^25 the count asks for.
 
 ## Growing it
 
@@ -65,9 +69,9 @@ glibc, which is how the growth path is exercised by an ordinary run.
 
 The new table is built fresh from the entries the old one holds, in memory no slot of the old one
 touches: generations are taken from the bottom of the arena up, one after the last, and only the
-mask and base words change, which is why the lookup reads them instead of holding them. A key's
-index under the next mask is its old index or its old index plus the old slot count, since the mask
-only gains a bit, so nothing has to be rehashed by division.
+mask and base words change, which is why the lookup reads them instead of holding them. A key's new
+home is its old one or its old one plus the old slot count, since the mask only gains a bit, so the
+rebuild never has to divide a 64-bit key.
 
 A rebuild from the live entries also mends a probe chain that `clearDispatch` cut: clearing zeroes a
 slot, and a key that had probed past it is then unreachable, which costs a page translation rather
@@ -78,11 +82,18 @@ and the arena is inside the first 4 GiB memory, which every module carries whate
 
 ## What it costs, and what stops bun
 
-The table is not what stops bun. V8 refuses any module over 1 GiB, measured: `buffer source exceeds
+The table is not what stops bun now that it can be as wide as the arena. V8 refuses any module over
+1 GiB, measured: `buffer source exceeds
 maximum size of 1073741824`, and 800 MB compiles while 1.6 GB does not load at all. It also caps a
 module at 1,000,000 functions, which is one per region. At 77 bytes of wasm per instruction, bun's
 21M instructions are about 1.6 GB of code, so a whole-image translation of bun cannot exist whatever
 the table holds. `biome` fails at `new WebAssembly.Module` for what looks like the same reason.
+
+bun today translates in 15 seconds into a 3.27 GB module, 46,077,209 instructions in 91,421
+regions, against a `.text` of 20,989,529 words. That is 2.2x the code the image holds, because a
+pointer entry inside a function makes the discovery walk re-emit the rest of that function. Removing
+that duplication is worth more to bun than anything in this document, and it is not the table:
+46M instructions at 77 bytes is over the module limit even without one duplicated block.
 
 The way through that is the mechanism the host already uses for a library the guest jumps into:
 translate the entry page, then every other page the first time control reaches it. Blocks, slots,
