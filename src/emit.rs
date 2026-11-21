@@ -1046,15 +1046,18 @@ pub fn translate(
     for &e in entries.iter().chain(pointer_entries.iter()) {
         queue.push_back(e);
     }
+    let stops: BTreeSet<u64> = entries.union(&pointer_entries).copied().collect();
+    let mut claimed: BTreeSet<u64> = BTreeSet::new();
     while let Some(start) = queue.pop_front() {
         if region_index.contains_key(&start) {
             continue;
         }
-        let region = discover_region(start, &insns, &entries);
+        let region = discover_region(start, &insns, &stops, &claimed);
         if region.blocks.is_empty() {
             continue;
         }
         for chunk in split_region(region) {
+            claimed.extend(chunk.blocks.iter().map(|b| b.addr));
             region_index.insert(chunk.blocks[0].addr, regions.len());
             regions.push(chunk);
         }
@@ -1429,7 +1432,12 @@ fn split_region(region: Region) -> Vec<Region> {
     chunks
 }
 
-fn discover_region(entry: u64, insns: &BTreeMap<u64, Insn>, entries: &BTreeSet<u64>) -> Region {
+fn discover_region(
+    entry: u64,
+    insns: &BTreeMap<u64, Insn>,
+    entries: &BTreeSet<u64>,
+    claimed: &BTreeSet<u64>,
+) -> Region {
     // Pass 1: find every block start. A block runs from its start to the first terminator, which
     // may pass over a later block's start; that is fine here because only terminators and their
     // targets matter. Pass 2 slices the blocks so that they are disjoint.
@@ -1469,7 +1477,10 @@ fn discover_region(entry: u64, insns: &BTreeMap<u64, Insn>, entries: &BTreeSet<u
                 }
             }
             for s in succ {
-                if (!entries.contains(&s) || s == entry) && !starts.contains(&s) {
+                if (!entries.contains(&s) || s == entry)
+                    && !claimed.contains(&s)
+                    && !starts.contains(&s)
+                {
                     worklist.push(s);
                 }
             }
@@ -1481,10 +1492,14 @@ fn discover_region(entry: u64, insns: &BTreeMap<u64, Insn>, entries: &BTreeSet<u
     // emitted twice and every fallthrough lands on a real block boundary.
     let mut blocks: Vec<Block> = Vec::new();
     for &start in &starts {
+        // A block another region already holds is reached through the dispatcher, not copied.
+        if claimed.contains(&start) {
+            continue;
+        }
         let mut list = Vec::new();
         let mut a = start;
         loop {
-            if a != start && (starts.contains(&a) || entries.contains(&a)) {
+            if a != start && (starts.contains(&a) || entries.contains(&a) || claimed.contains(&a)) {
                 break;
             }
             let Some(&ins) = insns.get(&a) else { break };
@@ -7902,15 +7917,20 @@ pub fn translate_page(
         .collect();
 
     let mut regions: Vec<Region> = Vec::new();
+    let stops: BTreeSet<u64> = entries.union(pointer_entries).copied().collect();
+    let mut claimed: BTreeSet<u64> = BTreeSet::new();
     for start in starts {
         if regions.iter().any(|r| r.blocks[0].addr == start) {
             continue;
         }
-        let region = discover_region(start, insns, &entries);
+        let region = discover_region(start, insns, &stops, &claimed);
         if region.blocks.is_empty() {
             continue;
         }
-        regions.extend(split_region(region));
+        for chunk in split_region(region) {
+            claimed.extend(chunk.blocks.iter().map(|b| b.addr));
+            regions.push(chunk);
+        }
     }
     if regions.len() >= TABLE_SLOTS_MAX as usize {
         return Err(format!("{} regions in one page exceeds the table", regions.len()));

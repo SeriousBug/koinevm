@@ -40,24 +40,25 @@ That makes the count large for a big program. bun's `.text` is 84 MB:
 | `bl` sites / distinct call targets | 1,037,211 / 63,351 |
 | distinct post-call addresses | 1,100,201 |
 | `svc` | 703 |
-| block starts the translator discovers | 10,548,016 |
+| block starts the translator discovers | 4,211,728 |
 
 Two instructions per block. Every conditional adds two starting points, the place it jumps to and the
 place after it, and every call adds its target and its return address.
 
-The table is two slots per block, rounded up to a power of two, because it is open-addressed and the
-probes have to be short. By that rule bun asks for 2^25 slots, which is the 512 MiB arena exactly,
-though the entries it holds fit half of that. For scale, gh is 5,066,681 instructions in 39,096
-regions and takes a 2^22-slot table, 64 MiB of its 504 MB module (390 MB of code and 91 MB of data,
-77 bytes of wasm per guest instruction).
+A block belongs to one region: the first one whose discovery reaches it. Entry points are taken real
+ones first - the ELF entries, function symbols, call targets and the unwind tables - and the
+addresses only a stored value reaches last, so a guess can only claim code that nothing better did.
+A later region that reaches a block another already holds stops there and takes the dispatcher to it
+instead of emitting a second copy. One start used to be one block in every region that reached it:
+bun discovered 10,548,016, `/usr/bin/git` 237,262 for 172,561 distinct addresses, `python3` 210,987
+for 204,559, `/bin/cat` 9,431 for 8,117. The copies cost more than their bytes, because a region
+ends where the next one begins and every exit shuffles the register file through the dispatcher:
+git was 897,381 instructions emitted for 668,056 distinct ones, gh 5,066,681 for 3,351,894.
 
-Two regions can hold the same start, when one reaches an address across its bounds and another
-begins there, and that used to take two slots: `git` held 237,262 entries for 172,561 distinct
-addresses, `python3` 6,428 of its 210,987, `/bin/cat` 1,314 of 9,431. The entry is now one slot, and
-when one of the two regions could only trap the other one keeps it. Because the block count is only
-an upper bound on the entries, a table that comes out narrower than its allocation is rebuilt at the
-width it needs before it is emitted: bun's 10,548,016 block starts are 4,211,728 addresses, and its
-table is 2^24 slots rather than the 2^25 the count asks for.
+The table is two slots per block, rounded up to a power of two, because it is open-addressed and the
+probes have to be short. By that rule bun asks for 2^24 slots, 268 MB of a table that holds 4,211,728
+entries. For scale, gh is 3,351,894 instructions in 39,090 regions and takes a 2^22-slot table, 33 MB
+of its 336 MB module (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
 
 ## Growing it
 
@@ -82,18 +83,18 @@ and the arena is inside the first 4 GiB memory, which every module carries whate
 
 ## What it costs, and what stops bun
 
-The table is not what stops bun now that it can be as wide as the arena. V8 refuses any module over
-1 GiB, measured: `buffer source exceeds
+V8 refuses any module over 1 GiB, measured: `buffer source exceeds
 maximum size of 1073741824`, and 800 MB compiles while 1.6 GB does not load at all. It also caps a
-module at 1,000,000 functions, which is one per region. At 77 bytes of wasm per instruction, bun's
+module at 1,000,000 functions, which is one per region. At 80 bytes of wasm per instruction, bun's
 21M instructions are about 1.6 GB of code, so a whole-image translation of bun cannot exist whatever
 the table holds. `biome` fails at `new WebAssembly.Module` for what looks like the same reason.
 
-bun today translates in 15 seconds into a 3.27 GB module, 46,077,209 instructions in 91,421
-regions, against a `.text` of 20,989,529 words. That is 2.2x the code the image holds, because a
-pointer entry inside a function makes the discovery walk re-emit the rest of that function. Removing
-that duplication is worth more to bun than anything in this document, and it is not the table:
-46M instructions at 77 bytes is over the module limit even without one duplicated block.
+bun translates in 9 seconds into a 1.48 GB module, 17,535,343 instructions in 85,910 regions,
+against a `.text` of 20,989,529 words. Before a block belonged to one region the same translation
+was 3.43 GB and 46,077,209 instructions, 2.2x the words the image holds, because a pointer entry
+inside a function made the discovery walk re-emit the rest of that function. The table is 268 MB of
+what is left, a fifth of it, and the code is 1.14 GB: still over the limit, so the whole-image path
+cannot carry bun however small the table gets.
 
 The way through that is the mechanism the host already uses for a library the guest jumps into:
 translate the entry page, then every other page the first time control reaches it. Blocks, slots,
