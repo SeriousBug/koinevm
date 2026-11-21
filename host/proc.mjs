@@ -12,8 +12,11 @@ const STACK_BYTES = 8 * 1024 * 1024;
 const SYSNODE = "koinevm";
 const RELEASE = "6.1.0-koinevm";
 const VERSION = "#1";
-/// The features the guest is told about in `AT_HWCAP`, as `/proc/cpuinfo` lists them.
-const FEATURES = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp";
+/// The features `/proc/cpuinfo` lists, which is the ones the translator covers: floating point and
+/// the vector file an aarch64 has always had. A library that reads this list picks a routine with
+/// them, so naming a feature the translator refuses is a trap in the middle of a run: libgcrypt
+/// takes the list at face value and its SHA-2 compression function is four words of `sha256h`.
+const FEATURES = "fp asimd evtstrm";
 
 /// Which process a name is about: `/proc/self` is this one, and a number is whichever process the
 /// registry knows by it, so a program reads another process's files the way it does on a kernel.
