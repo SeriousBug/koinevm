@@ -709,6 +709,16 @@ impl Module {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let report = std::env::var_os("KOINEVM_BYTES").is_some();
+        let mut parts: Vec<(&str, usize)> = Vec::new();
+        macro_rules! done {
+            ($name:expr, $at:expr) => {
+                if report {
+                    parts.push(($name, out.len() - $at));
+                }
+            };
+        }
+        let _ = &mut parts;
 
         let mut s = Vec::new();
         uleb(&mut s, self.types.len() as u64);
@@ -719,7 +729,9 @@ impl Module {
             uleb(&mut s, r.len() as u64);
             s.extend_from_slice(r);
         }
+        let a = out.len();
         Self::section(&mut out, 1, &s);
+        done!("types", a);
 
         let n_imports = self.imports.len() + self.global_imports.len() + self.mem_imports.len();
         if n_imports > 0 {
@@ -753,7 +765,9 @@ impl Module {
                 s.push(0x00);
                 uleb(&mut s, 1);
             }
+            let a = out.len();
             Self::section(&mut out, 2, &s);
+            done!("imports", a);
         }
 
         let mut s = Vec::new();
@@ -761,7 +775,9 @@ impl Module {
         for f in &self.funcs {
             uleb(&mut s, f.ty as u64);
         }
+        let a = out.len();
         Self::section(&mut out, 3, &s);
+        done!("functions", a);
 
         if self.table_min > 0 {
             let mut s = Vec::new();
@@ -778,7 +794,9 @@ impl Module {
                     uleb(&mut s, max as u64);
                 }
             }
+            let a = out.len();
             Self::section(&mut out, 4, &s);
+            done!("table", a);
         }
 
         if !self.mem_defs.is_empty() {
@@ -788,7 +806,9 @@ impl Module {
                 s.push(0x00);
                 uleb(&mut s, *pages as u64);
             }
+            let a = out.len();
             Self::section(&mut out, 5, &s);
+            done!("memories", a);
         }
 
         if !self.globals.is_empty() {
@@ -813,7 +833,9 @@ impl Module {
                 }
                 s.push(op::END);
             }
+            let a = out.len();
             Self::section(&mut out, 6, &s);
+            done!("globals", a);
         }
 
         if !self.exports.is_empty() {
@@ -825,7 +847,9 @@ impl Module {
                 s.push(*kind);
                 uleb(&mut s, *idx as u64);
             }
+            let a = out.len();
             Self::section(&mut out, 7, &s);
+            done!("exports", a);
         }
 
         if !self.elems.is_empty() {
@@ -841,7 +865,9 @@ impl Module {
                     uleb(&mut s, f as u64);
                 }
             }
+            let a = out.len();
             Self::section(&mut out, 9, &s);
+            done!("elements", a);
         }
 
         let mut s = Vec::new();
@@ -865,7 +891,9 @@ impl Module {
             uleb(&mut s, fb.len() as u64);
             s.extend_from_slice(&fb);
         }
+        let a = out.len();
         Self::section(&mut out, 10, &s);
+        done!("code", a);
 
         if !self.data.is_empty() {
             let mut s = Vec::new();
@@ -880,9 +908,25 @@ impl Module {
                 uleb(&mut s, bytes.len() as u64);
                 s.extend_from_slice(bytes);
             }
+            if report {
+                let mut w: Vec<(u64, usize)> = self.data.iter().map(|(o, b)| (*o, b.len())).collect();
+                w.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+                for (off, len) in w.iter().take(12) {
+                    eprintln!("bytes data segment at 0x{off:x}: {len}");
+                }
+            }
+            let a = out.len();
             Self::section(&mut out, 11, &s);
+            done!("data", a);
         }
 
+        if report {
+            let total = out.len();
+            let named: usize = parts.iter().map(|(_, n)| n).sum();
+            let line: Vec<String> = parts.iter().map(|(k, n)| format!("{} {} ({:.1}%)", k, n, 100.0 * *n as f64 / total as f64)).collect();
+            eprintln!("bytes module: {total}: {}", line.join(", "));
+            eprintln!("bytes module: {total} accounted {named} ({:.1}%), headers {}", 100.0 * named as f64 / total as f64, total - named - 8);
+        }
         out
     }
 }

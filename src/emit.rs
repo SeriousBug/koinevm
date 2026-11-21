@@ -2606,10 +2606,11 @@ fn region_body(
     layout: &Layout,
     ids: &Ids,
     unsupported: &mut Vec<(u64, String)>,
+    bytes: &mut Bytes,
 ) -> Result<(Func, BTreeSet<u64>, Exits), String> {
     let mut first = Vec::new();
     let mut exits = Exits::default();
-    match RegionEmitter::new(region, layout, ids, &mut first, &mut exits).emit() {
+    match RegionEmitter::new(region, layout, ids, &mut first, &mut exits, bytes).emit() {
         Ok((body, pcs)) => {
             unsupported.extend(first);
             Ok((body, pcs, exits))
@@ -2618,7 +2619,7 @@ fn region_body(
             let lenient = Layout { allow_undefined: true, ..*layout };
             let mut second = Vec::new();
             let mut exits = Exits::default();
-            match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits).emit() {
+            match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits, bytes).emit() {
                 Ok((body, pcs)) => {
                     unsupported.extend(second);
                     Ok((body, pcs, exits))
@@ -2666,9 +2667,10 @@ fn emit_regions(
     let mut failed = Vec::with_capacity(regions.len());
     let mut handed = BTreeSet::new();
     let mut exits = Exits::default();
+    let mut bytes = Bytes::default();
     for region in regions {
         let entry = region.blocks[0].addr;
-        match region_body(region, layout, ids, unsupported) {
+        match region_body(region, layout, ids, unsupported, &mut bytes) {
             Ok((body, pcs, counted)) => {
                 bodies.push(body);
                 failed.push(false);
@@ -2684,6 +2686,9 @@ fn emit_regions(
     }
     if std::env::var_os("KOINEVM_EXITS").is_some() {
         exits.print(what);
+    }
+    if std::env::var_os("KOINEVM_BYTES").is_some() {
+        bytes.print(what);
     }
     (bodies, failed, handed)
 }
@@ -2740,6 +2745,42 @@ impl Exits {
     }
 }
 
+/// Where a region's body bytes go, in the categories that a fix would act on: `KOINEVM_BYTES=1`
+/// prints them beside the module's sections, so the next thing to look at is a number.
+#[derive(Default)]
+struct Bytes {
+    /// The stack guard, the FPCR refresh and the poll budget a region starts from.
+    prologue: usize,
+    /// The block structure the region dispatches its own jumps through: the loop, one `block` per
+    /// block, and the `br_table`.
+    dispatch: usize,
+    /// Guest instructions.
+    guest: usize,
+    /// Terminators that stay inside the region, and the `bl`/`ret` machinery that is not the exit.
+    control: usize,
+    /// The pc and `return` a region hands the dispatcher.
+    exit: usize,
+    poll: usize,
+    trace: usize,
+}
+
+impl Bytes {
+    fn print(&self, what: &str) {
+        let total = self.prologue + self.dispatch + self.guest + self.control + self.exit + self.poll + self.trace;
+        let pct = |n: usize| if total == 0 { 0.0 } else { 100.0 * n as f64 / total as f64 };
+        eprintln!(
+            "bytes {what}: {total} in regions: guest {} ({:.1}%), dispatch {} ({:.1}%), control {} ({:.1}%), exit {} ({:.1}%), poll {} ({:.1}%), prologue {} ({:.1}%), trace {}",
+            self.guest, pct(self.guest),
+            self.dispatch, pct(self.dispatch),
+            self.control, pct(self.control),
+            self.exit, pct(self.exit),
+            self.poll, pct(self.poll),
+            self.prologue, pct(self.prologue),
+            self.trace
+        );
+    }
+}
+
 struct RegionEmitter<'a> {
     f: Func,
     region: &'a Region,
@@ -2750,6 +2791,7 @@ struct RegionEmitter<'a> {
     /// produces. Each one needs a dispatch slot, and a block that is not here needs none.
     handed: BTreeSet<u64>,
     exits: &'a mut Exits,
+    bytes: &'a mut Bytes,
     open: u32,
     cur_pc: u64,
     /// Whether the instruction being emitted is a 64-bit vector form, whose destination keeps the
@@ -2764,6 +2806,7 @@ impl<'a> RegionEmitter<'a> {
         ids: &'a Ids,
         unsupported: &'a mut Vec<(u64, String)>,
         exits: &'a mut Exits,
+        bytes: &'a mut Bytes,
     ) -> Self {
         let mut f = Func::new(ids.ty_region);
         f.locals = vec![
@@ -2778,6 +2821,7 @@ impl<'a> RegionEmitter<'a> {
             unsupported,
             handed: BTreeSet::new(),
             exits,
+            bytes,
             open: 0,
             cur_pc: 0,
             narrow: false,
@@ -2785,6 +2829,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit(mut self) -> Result<(Func, BTreeSet<u64>), String> {
+        let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
         self.f.lg(P_ENTRY);
         self.f.ls(L_PC);
@@ -2821,6 +2866,8 @@ impl<'a> RegionEmitter<'a> {
         self.f.mem(I32_LOAD, 2, 0);
         self.f.gs(G_FPCR);
 
+        self.bytes.prologue += self.f.body.len() - prologue_at;
+        let structure_at = self.f.body.len();
         self.f.loop_();
         self.open = 1;
         for _ in 0..n {
@@ -2830,6 +2877,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.lg(L_PC);
         let labels: Vec<u32> = (0..n as u32).collect();
         self.f.br_table(&labels, 0);
+        self.bytes.dispatch += self.f.body.len() - structure_at;
         for i in 0..n {
             self.f.end();
             self.open -= 1;
@@ -2847,7 +2895,10 @@ impl<'a> RegionEmitter<'a> {
             next = addr + 4;
             if is_terminator(&insn) {
                 self.emit_trace(addr, self.layout.trace);
+                let at = self.f.body.len();
+                let nested = self.bytes.exit + self.bytes.poll;
                 self.emit_term(addr, insn)?;
+                self.bytes.control += (self.f.body.len() - at).saturating_sub(self.bytes.exit + self.bytes.poll - nested);
                 if !falls_through(&insn) {
                     return Ok(());
                 }
@@ -2856,7 +2907,10 @@ impl<'a> RegionEmitter<'a> {
             // An instruction the emitter cannot finish costs that instruction, not the region
             // around it: with `allow_undefined` the rest of the block still translates, and the
             // gap is recorded at the address it was raised for.
-            match self.emit_insn(addr, insn) {
+            let at = self.f.body.len();
+            let r = self.emit_insn(addr, insn);
+            self.bytes.guest += self.f.body.len() - at;
+            match r {
                 Ok(()) => {}
                 Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
                 Err(e) => return Err(e),
@@ -2974,17 +3028,21 @@ impl<'a> RegionEmitter<'a> {
 
     fn emit_return_const(&mut self, target: u64) {
         self.handed.insert(target);
+        let at = self.f.body.len();
         self.f.i64c(target as i64);
         self.f.op(RETURN);
+        self.bytes.exit += self.f.body.len() - at;
     }
 
     fn emit_return_reg(&mut self, r: u32) {
+        let at = self.f.body.len();
         if r == 31 {
             self.f.i64c(0);
         } else {
             self.f.lg(r);
         }
         self.f.op(RETURN);
+        self.bytes.exit += self.f.body.len() - at;
     }
 
     fn emit_jump(&mut self, target: u64) {
@@ -3018,6 +3076,7 @@ impl<'a> RegionEmitter<'a> {
         // The run stops here and the host resumes at the target, which the dispatcher is then given.
         self.exits.poll += 1;
         self.handed.insert(target);
+        let poll_at = self.f.body.len();
         self.f.lg(L_POLL);
         self.f.i32c(1);
         self.f.op(I32_SUB);
@@ -3040,6 +3099,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.mem(I64_STORE, 3, 0);
         self.f.i64c(0);
         self.f.op(RETURN);
+        self.bytes.poll += self.f.body.len() - poll_at;
         self.close_if();
         self.close_if();
     }
@@ -5181,6 +5241,12 @@ impl<'a> RegionEmitter<'a> {
     /// the address alone, and writing all 63 registers at every branch would make the module ten
     /// times the size of the image for it.
     fn emit_trace(&mut self, addr: u64, state: bool) {
+        let at = self.f.body.len();
+        self.trace_body(addr, state);
+        self.bytes.trace += self.f.body.len() - at;
+    }
+
+    fn trace_body(&mut self, addr: u64, state: bool) {
         let Some(t) = self.ids.trace else { return };
         if state {
             for r in 0..NR {
