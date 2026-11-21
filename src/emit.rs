@@ -16,7 +16,7 @@
 //!   silently aliasing low memory.
 
 use crate::decode::*;
-use crate::elf::{Elf, PF_W, PF_X};
+use crate::elf::{Elf, ET_EXEC, PF_W, PF_X};
 use crate::wasm::op::*;
 use crate::wasm::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -1023,7 +1023,17 @@ pub fn translate(
     if heap_base >= stack_floor {
         return Err("image too large for the fixed layout".into());
     }
-    for (image, arena) in images.all().zip([IMAGE_BASE, INTERP_BASE]) {
+    // A program that is not position-independent is linked where its toolchain put it, and Go links
+    // at 64 KiB: the arena's floor is the program's own lowest segment when that is below the base
+    // a PIE would be given. The engine keeps the first page of the first chunk, which holds the
+    // register shadow, the trace ring and the scratch.
+    let floor = if elf.etype == ET_EXEC {
+        let low = elf.segments.iter().map(|s| s.vaddr).min().unwrap_or(IMAGE_BASE);
+        (low & !0xfff).max(ENGINE_LOW)
+    } else {
+        IMAGE_BASE
+    };
+    for (image, arena) in images.all().zip([floor, INTERP_BASE]) {
         for s in &image.segments {
             if s.vaddr < arena || s.end() > stack_floor {
                 return Err(format!(
