@@ -174,6 +174,15 @@ export class Kernel {
         procTarget: (name) => procLink(this, name),
         procDir: (name) => procEntries(this, name),
       });
+    // A descriptor table outlives the program that made it, so an exec brings one along. The
+    // `/proc` it answers with is the process's that is reading, not the one that made the table:
+    // without this, every child of a shell read the shell's `maps` and the shell's `smaps`.
+    if (options.files) {
+      this.files.proc = (name) => procFile(this, name);
+      this.files.procTarget = (name) => procLink(this, name);
+      this.files.procDir = (name) => procEntries(this, name);
+      this.files.pid = this.pid;
+    }
     this.exited = null;
     /// `exit` ends one thread and `exit_group` ends them all, so the host has to know which.
     this.exitedGroup = false;
@@ -378,6 +387,9 @@ export class Kernel {
         prot: Number(prot),
         flags: Number(flags),
         contents,
+        // The name `/proc/self/maps` gives a mapping is the file behind it, which a program reads
+        // to find out whether the code it is running came from a library.
+        name: contents ? k.files.nameOf(Number(fd)) : null,
       });
       if (process.env.KOINEVM_TRACE_SYSCALLS)
         console.error(
@@ -429,6 +441,7 @@ export class Kernel {
       brk: this.space.brk,
       free: this.space.free.map((s) => ({ ...s })),
       images: this.space.images.map((i) => ({ ...i })),
+      regions: this.space.regions.map((r) => ({ ...r })),
       fds: new Map([...this.files.map].map(([fd, entry]) => [fd, this.files.copyEntry(entry)])),
       nextFd: this.files.next,
       cwd: this.files.cwd,
@@ -446,6 +459,7 @@ export class Kernel {
     this.space.brk = state.brk;
     this.space.free = state.free;
     this.space.images = state.images;
+    this.space.regions = state.regions;
     this.files.map = state.fds;
     this.files.next = state.nextFd;
     this.files.cwd = state.cwd;
@@ -790,6 +804,19 @@ export class Kernel {
     this.on(62, (k, fd, off, whence) => {
       const r = k.files.seek(Number(fd), Number(BigInt.asIntN(64, off)), Number(whence));
       return [BigInt(r), 0];
+    });
+
+    // `sendfile`: a copy from a file to whatever the other descriptor is. The bytes pass through
+    // here rather than through the guest's own buffer, which is the whole point of the call; nginx
+    // serves a static file this way and answers nothing at all when it is missing.
+    this.on(71, (k, out, input, off, count) => {
+      const n = Math.min(Number(count), 0x7ffff000);
+      const at = off === 0n ? null : Number(BigInt.asUintN(64, k.u64(off)));
+      const bytes = at === null ? k.files.read(Number(input), n) : k.files.pread(Number(input), n, at);
+      if (typeof bytes === "number") return [BigInt(bytes), 0];
+      const wrote = writeBytes(k, Number(out), Buffer.from(bytes));
+      if (wrote > 0 && at !== null) k.put64(off, BigInt(at + wrote));
+      return [BigInt(wrote), 0];
     });
 
     this.on(80, (k, fd, buf) => {
