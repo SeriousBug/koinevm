@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { AddressSpace, CHUNK, EFAULT, ENOMEM, EINVAL } from "./addressspace.mjs";
 import { Files, AT_FDCWD, ENOENT, WOULD_BLOCK, O_WRONLY, O_RDWR, terminal } from "./files.mjs";
 import { procEntries, procFile, procLink } from "./proc.mjs";
+import { syscallName } from "./syscall-names.mjs";
 import { Usage, rusageBytes, tmsBytes } from "./usage.mjs";
 import {
   Net,
@@ -321,14 +322,14 @@ export class Kernel {
           return text === null ? hex : `${hex} "${text}"`;
         })
         .join(", ");
-      console.error(`syscall ${Number(nr)}(${args}) pid ${this.pid}`);
+      console.error(`syscall ${syscallName(nr)}(${args}) pid ${this.pid}`);
     }
     const fn = this.table.get(Number(nr));
     if (!fn) {
       const n = Number(nr);
       if (!this.missing.has(n)) {
         this.missing.add(n);
-        if (process.env.KOINEVM_SYSCALLS) console.error(`unimplemented syscall ${n}`);
+        if (process.env.KOINEVM_SYSCALLS) console.error(`unimplemented syscall ${syscallName(n)}`);
       }
       return this.fail(ENOSYS);
     }

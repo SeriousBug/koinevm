@@ -19,7 +19,7 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     "usage: koinevm translate <elf> -o <out.wasm> [--bounds=check|trust] [--mem-limit=<size>] [--trace]\n       \
-     [--argv=a,b] [--env=k=v,...] [--rootfs=<dir>] [--interp=<elf>] [--interp-base=0xADDR]\n       \
+     [--argv=a,b | --arg=a --arg=b] [--env=k=v,...] [--rootfs=<dir>] [--interp=<elf>] [--interp-base=0xADDR]\n       \
      koinevm page      (a request per line on stdin, a module back on stdout)\n       \
      koinevm gaps <elf> [--rootfs=<dir>] [--tsv]\n       \
      koinevm decode <hex word>...\n       \
@@ -328,6 +328,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     i += 1;
                 } else if let Some(v) = a.strip_prefix("--argv=") {
                     argv = v.split(',').map(|s| s.as_bytes().to_vec()).collect();
+                    i += 1;
+                } else if let Some(v) = a.strip_prefix("--arg=") {
+                    // One argument, verbatim: `--argv` splits on commas, and a shell program's `-c`
+                    // string or an `openssl` subject holds them.
+                    argv.push(v.as_bytes().to_vec());
                     i += 1;
                 } else if let Some(v) = a.strip_prefix("--env=") {
                     envp = v.split(',').map(|s| s.as_bytes().to_vec()).collect();

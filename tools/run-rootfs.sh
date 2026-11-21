@@ -28,22 +28,30 @@ fi
 prog=$1
 shift
 
-# The translator takes the arguments comma-separated, which no argument in a shell command has.
-argv=$prog
-for a in "$@"; do argv="$argv,$a"; done
+# Each argument goes to the translator as one `--arg`, which is the form that keeps an argument
+# whole: the `--argv` form splits on commas, and a shell's `-c` string has them.
+args=(--arg="$prog")
+for a in "$@"; do args+=(--arg="$a"); done
 
 # How much address space the guest is given, in bytes with an optional unit like `8GiB`: a property
 # of the run, because the module declares its memories and the page table that covers them.
 limit=${KOINEVM_MEM_LIMIT:-}
-key=$(printf '%s_' "$prog" "$@" "$env" "$limit" | tr -c 'A-Za-z0-9_.-' '_')${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}
+
+digest() {
+    if command -v shasum > /dev/null; then shasum -a 256; else sha256sum; fi
+}
+# The key is a digest of the argument list rather than the list itself, so two argument lists that
+# differ only in a character the sanitizer folds still get two modules.
+name=$(basename "$prog" | tr -c 'A-Za-z0-9_.-' '_')
+key=$name-$(printf '%s\0' "$prog" "$@" "$env" "$limit" | digest | cut -c1-32)
+key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}
 wasm="target/tmp/rootfs_$key.wasm"
 mkdir -p target/tmp
 
 # A cached module is the output of one build of the translator, so a rebuild makes every cached one
 # stale: the layout, the metadata and the conventions the host shares with the translator all move.
 # The build is named by what it produced, and a different name is a different cache.
-build=$(shasum -a 256 target/release/koinevm 2> /dev/null | cut -d' ' -f1)
-if [[ -z $build ]]; then build=$(sha256sum target/release/koinevm 2> /dev/null | cut -d' ' -f1); fi
+build=$(digest < target/release/koinevm 2> /dev/null | cut -c1-32)
 if [[ -z $build ]]; then build="$(wc -c < target/release/koinevm)-$(date -r target/release/koinevm +%s)"; fi
 if [[ $(cat target/tmp/rootfs.build 2> /dev/null) != "$build" ]]; then
     rm -f target/tmp/rootfs_*.wasm target/tmp/rootfs_*.wasm.json target/tmp/rootfs_*.log
@@ -52,7 +60,7 @@ fi
 
 if [[ ! -f $wasm || -n ${KOINEVM_RETRANSLATE:-} ]]; then
     if ! ./target/release/koinevm translate "$rootfs$prog" -o "$wasm" --rootfs="$rootfs" \
-            --argv="$argv" --env="$env" ${KOINEVM_TRACE:+--trace} ${KOINEVM_TRACE_LOOPS:+--trace-loops} \
+            "${args[@]}" --env="$env" ${KOINEVM_TRACE:+--trace} ${KOINEVM_TRACE_LOOPS:+--trace-loops} \
             ${limit:+--mem-limit=$limit} \
             > "target/tmp/rootfs_$key.log" 2>&1; then
         echo "translate failed:" >&2
