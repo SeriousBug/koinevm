@@ -434,15 +434,37 @@ pub mod simd {
 }
 
 #[derive(Default)]
+/// Where a function keeps the guest's register file instead of its parameter list: indices below
+/// `registers` name a guest register, which is the mutable global `first + r`, and the function's
+/// own scratch locals start at `locals` in the index space the emitter writes them in, so a local
+/// `L_PC` keeps its number whether the register file is passed in or lives in the module.
+#[derive(Clone, Copy)]
+pub struct RegFile {
+    pub first: u32,
+    pub registers: u32,
+    pub locals: u32,
+}
+
 pub struct Func {
     pub ty: u32,
     pub locals: Vec<u8>,
     pub body: Vec<u8>,
+    pub regs: Option<RegFile>,
 }
 
 impl Func {
     pub fn new(ty: u32) -> Self {
-        Func { ty, locals: Vec::new(), body: Vec::new() }
+        Func { ty, locals: Vec::new(), body: Vec::new(), regs: None }
+    }
+
+    /// The index a guest register or a scratch local is read at, which a function with a register
+    /// file answers differently from one without.
+    fn slot(&self, i: u32, local: u8, global: u8) -> (u8, u32) {
+        match self.regs {
+            Some(r) if i < r.registers => (global, r.first + i),
+            Some(r) => (local, i - r.locals),
+            None => (local, i),
+        }
     }
     pub fn op(&mut self, o: u8) -> &mut Self {
         self.body.push(o);
@@ -478,7 +500,8 @@ impl Func {
     }
 
     pub fn lg(&mut self, i: u32) -> &mut Self {
-        self.idx(op::LOCAL_GET, i)
+        let (o, i) = self.slot(i, op::LOCAL_GET, op::GLOBAL_GET);
+        self.idx(o, i)
     }
     pub fn gg(&mut self, i: u32) -> &mut Self {
         self.idx(op::GLOBAL_GET, i)
@@ -487,7 +510,8 @@ impl Func {
         self.idx(op::GLOBAL_SET, i)
     }
     pub fn ls(&mut self, i: u32) -> &mut Self {
-        self.idx(op::LOCAL_SET, i)
+        let (o, i) = self.slot(i, op::LOCAL_SET, op::GLOBAL_SET);
+        self.idx(o, i)
     }
     pub fn lt(&mut self, i: u32) -> &mut Self {
         self.idx(op::LOCAL_TEE, i)
@@ -619,10 +643,13 @@ pub struct Module {
     /// that translates more code for an existing run takes the ones the run has, so both see the
     /// same bytes. Memory index 0 is the first, which is where the engine's own state lives.
     pub mem_imports: Vec<(String, String)>,
-    /// `(type, mutable, initial value)`, indexed from zero because a module here imports no global.
+    /// `(type, mutable, initial value)`, in the global index space after the imported ones.
     /// A global is the one thing a translated region can keep between instructions without a
-    /// memory round trip, which is what the preemption counter needs.
+    /// memory round trip, which is what the guest's register file and the preemption counter need.
     pub globals: Vec<(u8, bool, i64)>,
+    /// `(module, name, type, mutable)`. A page module is an instance of its own, so the guest's
+    /// register file has to be the one set of globals the image holds, and a page imports it.
+    pub global_imports: Vec<(String, String, u8, bool)>,
     pub data: Vec<(u64, Vec<u8>)>,
 }
 
@@ -639,6 +666,7 @@ impl Module {
             mem_defs: Vec::new(),
             mem_imports: Vec::new(),
             globals: Vec::new(),
+            global_imports: Vec::new(),
             data: Vec::new(),
         }
     }
@@ -646,7 +674,7 @@ impl Module {
     /// imports no globals.
     pub fn global(&mut self, ty: u8, init: i64) -> u32 {
         self.globals.push((ty, true, init));
-        (self.globals.len() - 1) as u32
+        (self.global_imports.len() + self.globals.len() - 1) as u32
     }
     pub fn ty(&mut self, params: Vec<u8>, results: Vec<u8>) -> u32 {
         if let Some(i) = self.types.iter().position(|t| t.0 == params && t.1 == results) {
@@ -655,6 +683,8 @@ impl Module {
         self.types.push((params, results));
         (self.types.len() - 1) as u32
     }
+    /// Function imports, which is what a function index counts first: globals and memories have
+    /// index spaces of their own.
     pub fn n_imports(&self) -> u32 {
         self.imports.len() as u32
     }
@@ -691,7 +721,7 @@ impl Module {
         }
         Self::section(&mut out, 1, &s);
 
-        let n_imports = self.imports.len() + self.mem_imports.len();
+        let n_imports = self.imports.len() + self.global_imports.len() + self.mem_imports.len();
         if n_imports > 0 {
             let mut s = Vec::new();
             uleb(&mut s, n_imports as u64);
@@ -702,6 +732,15 @@ impl Module {
                 s.extend_from_slice(im.name.as_bytes());
                 s.push(0x00);
                 uleb(&mut s, im.ty as u64);
+            }
+            for (module, name, ty, mutable) in &self.global_imports {
+                uleb(&mut s, module.len() as u64);
+                s.extend_from_slice(module.as_bytes());
+                uleb(&mut s, name.len() as u64);
+                s.extend_from_slice(name.as_bytes());
+                s.push(0x03);
+                s.push(*ty);
+                s.push(u8::from(*mutable));
             }
             // A memory an import declares with a minimum of one page and no maximum accepts any
             // size the host hands it, which is what a guest chunk of four gigabytes is.
@@ -758,8 +797,20 @@ impl Module {
             for &(ty, mutable, init) in &self.globals {
                 s.push(ty);
                 s.push(if mutable { 1 } else { 0 });
-                s.push(if ty == I64 { op::I64_CONST } else { op::I32_CONST });
-                sleb(&mut s, init);
+                match ty {
+                    V128 => {
+                        s.extend_from_slice(&[0xfd, 0x0c]);
+                        s.extend_from_slice(&[0; 16]);
+                    }
+                    I64 => {
+                        s.push(op::I64_CONST);
+                        sleb(&mut s, init);
+                    }
+                    _ => {
+                        s.push(op::I32_CONST);
+                        sleb(&mut s, init);
+                    }
+                }
                 s.push(op::END);
             }
             Self::section(&mut out, 6, &s);

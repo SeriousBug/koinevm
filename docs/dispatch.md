@@ -165,10 +165,14 @@ those pages are generated code and already go through the lazy path.
 
 ## What a region exit costs
 
-Every pc a region hands over costs the 65 wasm values the ABI passes: 33 `local.get` for the integer
-file, 32 for the vector file, then the next pc and a `return`, about 135 bytes at every exit site.
-`KOINEVM_EXITS=1` counts the sites by what made them, over the module and over each page module the
-run translated:
+A region hands back the next pc and nothing else, an `i64.const` and a `return`, about ten bytes.
+The guest's register file is the module's globals: 33 `i64` for x0..x30, sp and nzcv, then 32
+`v128`, defined by the image and exported so a page module can import the same ones.
+
+It used to be the region's parameter list, 65 values in and 65 out. That cost about 135 bytes at
+every exit site and, much worse, about 21 ns of every call: a `call_indirect` carrying the register
+file measured 22.6 ns against 1.3 ns for the same work carrying nothing. `KOINEVM_EXITS=1` counts
+the sites by what made them, over the module and over each page module a run translates:
 
 | | python3 | git |
 |---|---:|---:|
@@ -179,22 +183,30 @@ run translated:
 | `svc` | 395 | 247 |
 | total | 158,725 | 122,475 |
 
-Calls are not the biggest source, polls are. Every backward branch opens with a budget check whose
-exit sits inside an `if`, and the shuffle inside it costs 212 bytes a site: python3 translated with
-polls left out is 54.4 MB against 66.1 MB with them.
+Calls are not the largest source, polls are: every backward branch opens with a budget check whose
+exit sits inside an `if`, and the shuffle inside it cost 212 bytes a site, which is why python3
+translated with polls left out was 54.4 MB against 66.1 MB with them.
 
-Those 135 bytes are the same 65 instructions at every site, so they can be hoisted out of the exit
-sites and into the region. A region that keeps its next pc in a local can `br` to one tail at the end
-of the function, and the tail does the 65 `local.get`s once. python3's own module has 7,709 regions
-and 125,628 exit sites, so the tail would take about 14 MB of its 66.1 MB, and 13 MB of git's 61.4
-MB, with no change to the ABI, to the table, or to what a run executes.
+With the register file in globals, python3's module went from 66.1 MB to 49.8 MB and git's from
+61.4 MB to 46.6 MB, and the runs got faster rather than slower, since the shuffle was paid per call:
 
-A `return_call_indirect` straight to the next region would not save those bytes, because a tail call
-pushes its arguments in the caller too. What would is a signature that carries fewer registers, which
-needs several region types and a dispatch word that names one, or leaving the guest's state in linear
-memory, which costs a load and a store per instruction instead. Both are worth less than the tail:
-`global.get` of a mutable global costs about twice `local.get`, measured at 0.185 ns against 0.093
-ns per guest instruction in a register-only loop.
+| | before | after |
+|---|---:|---:|
+| `python3 -c 'print(sum(range(200000)))'` | 2,285 ms | 1,508 ms |
+| a call-heavy python loop | 2,513 ms | 1,653 ms |
+| `git --version` | 366 ms | 281 ms |
+| a bash loop of 2,000 iterations | 964 ms | 674 ms |
+
+A register read is a `global.get` now instead of a `local.get`: 0.203 ns per access against 0.099 in
+a register-only loop, about 0.31 ns more per guest instruction. An imported global is slower still,
+0.364 ns, which is why the image defines the file and a page module imports it rather than the
+other way round. The FPCR and the poll's counter are globals for the same reason.
+
+A `return_call_indirect` straight to the next region would not have helped, because a tail call
+pushes its arguments in the caller too, which is the cost this removed. What is left of that idea is
+a signature that carries fewer registers, which needs several region types and a dispatch word that
+names one, or leaving the guest's state in linear memory, which costs a load and a store per
+instruction instead.
 
 ## What it costs, and what stops bun
 

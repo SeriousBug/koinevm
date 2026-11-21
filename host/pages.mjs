@@ -19,6 +19,9 @@ const SHADOW_PC = 0x108;
 /// One helper per access shape, which the image exports and a page module imports: `N_ACCESS` in
 /// src/emit.rs.
 const ACCESS_HELPERS = 23;
+/// x0..x30, sp and nzcv, then v0..v31: `NR` and `NVEC` in src/emit.rs.
+const REG_INT = 33;
+const REG_VEC = 32;
 const TABLE_SLOT = 16;
 /// Where the dispatch arena ends, which is where `mmap` begins: `MMAP_BASE` in src/emit.rs.
 const TABLE_ARENA_END = 0x4000_0000;
@@ -186,6 +189,11 @@ export class Mach {
     // functions is most of a page module's bytes at a big address space, and it is dead code in
     // every page whose code stays below the first memory.
     const env = { ...this.imports, mem: this.kernel.space.memories[0] };
+    // The guest's register file is the image's globals, and a page module names the same ones:
+    // both instances have to see one set of registers for control to cross between them. v128
+    // globals pass between instances but not through JS, which is why they are never read here.
+    for (let i = 0; i < REG_INT; i++) env[`x${i}`] = this.instance.exports[`x${i}`];
+    for (let i = 0; i < REG_VEC; i++) env[`v${i}`] = this.instance.exports[`v${i}`];
     this.kernel.space.memories.forEach((memory, k) => {
       if (k > 0) env[`g${k}`] = memory;
     });

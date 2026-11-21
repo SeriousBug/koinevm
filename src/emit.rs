@@ -54,14 +54,23 @@ pub const L_S0: u32 = L_F1 + 1;
 /// The poll's budget while a region runs: a local, because a backward branch decrements it and a
 /// mutable global would have to be written through to memory every iteration.
 pub const L_POLL: u32 = L_S0 + 1;
-/// The module's one global for floating point: the low half of the FPCR the guest last wrote. A
-/// region prologue here refreshes it from the shadow, and `msr fpcr` writes both, so every FP
-/// instruction reads a register that follows the guest. Reading the shadow at each operation
-/// instead would be a load per operation where this is a global read, and the shadow still decides
-/// what a region sees first: a callee that writes FPCR returns through the dispatcher, and every
-/// image is its own module, whose regions reload the shadow as they start. The poll's counter is
-/// the module's second global, for the same reason.
-pub const G_FPCR: u32 = 0;
+/// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
+/// global each. wasm passes parameters by value, so a region that carried them in its signature
+/// paid about 21 ns of shuffling at every call; as globals they cost a load or a store where they
+/// are named and nothing at all where control crosses to the next region. The image defines these
+/// and exports them, because a page module is an instance of its own and has to name the same
+/// registers.
+pub const G_X0: u32 = 0;
+pub const G_SP: u32 = 31;
+pub const G_NZCV: u32 = 32;
+pub const G_V0: u32 = 33;
+/// The low half of the FPCR the guest last wrote. A region prologue refreshes it from the shadow,
+/// and `msr fpcr` writes both, so every FP instruction reads a register that follows the guest.
+/// Reading the shadow at each operation instead would be a load per operation where this is a
+/// global read, and the shadow still decides what a region sees first: a callee that writes FPCR
+/// returns through the dispatcher, and every image is its own module, whose regions reload the
+/// shadow as they start.
+pub const G_FPCR: u32 = G_V0 + NVEC;
 /// The FPCR fields that change what an FP instruction computes. RMode is the rounding, and both
 /// others are single bits: FZ flushes denormals, DN makes every NaN result the default one.
 const FPCR_RMODE_SHIFT: u32 = 22;
@@ -1019,13 +1028,27 @@ fn emit_chunk_access(
 }
 
 fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> Prelude {
-    let mut region_params = vec![I64; NR as usize];
-    region_params.extend(vec![V128; NVEC as usize]);
-    region_params.push(I32); // entry block
-    let mut region_results = vec![I64; NR as usize];
-    region_results.extend(vec![V128; NVEC as usize]);
-    region_results.push(I64);
-    let ty_region = m.ty(region_params, region_results);
+    // A region takes the block to start at and hands back the next pc. A page module imports the
+    // image's register file rather than defining one, since the two instances have to name the
+    // same registers for control to cross between them.
+    if import_helpers {
+        for r in 0..NR {
+            m.global_imports.push(("env".into(), format!("x{r}"), I64, true));
+        }
+        for r in 0..NVEC {
+            m.global_imports.push(("env".into(), format!("v{r}"), V128, true));
+        }
+    } else {
+        m.globals.extend(std::iter::repeat((I64, true, 0)).take(NR as usize));
+        m.globals.extend(std::iter::repeat((V128, true, 0)).take(NVEC as usize));
+        for r in 0..NR {
+            m.exports.push((format!("x{r}"), 3, G_X0 + r));
+        }
+        for r in 0..NVEC {
+            m.exports.push((format!("v{r}"), 3, G_V0 + r));
+        }
+    }
+    let ty_region = m.ty(vec![I32], vec![I64]);
     let ty_syscall = m.ty(vec![I64; 7], vec![I64, I32]);
     let ty_trap = m.ty(vec![I32, I64, I32], vec![]);
     let ty_ii_i64 = m.ty(vec![I64, I64], vec![I64]);
@@ -1951,36 +1974,22 @@ fn emit_rbit(m: &mut Module, ty: u32) -> u32 {
 // ---------------------------------------------------------------- dispatcher
 
 fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
-    // Parameters: 0 = pc, 1 = sp, 2 = resume. Locals hold the rest of the guest state.
+    // Parameters: 0 = pc, 1 = sp, 2 = resume. The guest's registers are the module's globals, so
+    // the dispatcher holds only the search it is doing and nothing that crosses a region.
     let mut f = Func::new(ty);
     const PC: u32 = 0;
     const SP: u32 = 1;
-    const X0: u32 = 3;
-    f.locals = vec![I64; 31]; // x0..x30 -> 3..33
-    f.locals.push(I64); // nzcv -> 34
-    f.locals.push(I32); // idx -> 35
-    f.locals.push(I64); // next pc -> 36
-    f.locals.push(I32); // status -> 37
-    f.locals.push(I32); // entry block -> 38
-    f.locals.push(I64); // key: pc >> 2 -> 39
-    f.locals.push(I64); // want tag: key + 1 -> 40
-    f.locals.push(I64); // dispatch slot -> 41
-    f.locals.push(I32); // slot address -> 42
-    f.locals.extend(vec![V128; NVEC as usize]); // v0..v31 -> 43..74
-    f.locals.push(I32); // dispatch table base -> 75
-    f.locals.push(I32); // dispatch table mask -> 76
-    const NZCV: u32 = X0 + 31;
-    const IDX: u32 = NZCV + 1;
-    const NEXT: u32 = IDX + 1;
-    const STATUS: u32 = NEXT + 1;
-    const ENTRY: u32 = STATUS + 1;
-    const KEY: u32 = ENTRY + 1;
-    const WANT: u32 = KEY + 1;
-    const SLOTV: u32 = WANT + 1;
-    const SLOTA: u32 = SLOTV + 1;
-    const V0: u32 = SLOTA + 1;
-    const TBASE: u32 = V0 + NVEC;
-    const TMASK: u32 = TBASE + 1;
+    const IDX: u32 = 3;
+    const NEXT: u32 = 4;
+    const STATUS: u32 = 5;
+    const ENTRY: u32 = 6;
+    const KEY: u32 = 7;
+    const WANT: u32 = 8;
+    const SLOTV: u32 = 9;
+    const SLOTA: u32 = 10;
+    const TBASE: u32 = 11;
+    const TMASK: u32 = 12;
+    f.locals = vec![I32, I64, I32, I32, I64, I64, I64, I32, I32, I32];
 
     // A resumed run takes the guest state the previous run left in the shadow, which is how the
     // host hands control back after it has translated the page the guest jumped into.
@@ -1990,33 +1999,37 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     for r in 0..31u32 {
         f.i32c(SHADOW as i32 + (r as i32) * 8);
         f.mem(I64_LOAD, 3, 0);
-        f.ls(X0 + r);
+        f.gs(G_X0 + r);
     }
     f.i32c(SHADOW_SP as i32);
     f.mem(I64_LOAD, 3, 0);
-    f.ls(SP);
+    f.gs(G_SP);
     f.i32c(SHADOW_NZCV as i32);
     f.mem(I64_LOAD, 3, 0);
-    f.ls(NZCV);
+    f.gs(G_NZCV);
     f.i32c(SHADOW_PC as i32);
     f.mem(I64_LOAD, 3, 0);
     f.ls(PC);
     for r in 0..NVEC {
         f.i32c((SHADOW_V0 + r as u64 * 16) as i32);
         f.simd_mem(simd::V128_LOAD, 4, 0);
-        f.ls(V0 + r);
+        f.gs(G_V0 + r);
     }
     f.op(ELSE);
+    // A fresh run starts every register but the stack pointer at zero, which is what the kernel
+    // hands a program at its entry point.
     for i in 0..31u32 {
         f.i64c(0);
-        f.ls(X0 + i);
+        f.gs(G_X0 + i);
     }
     f.i64c(0);
-    f.ls(NZCV);
+    f.gs(G_NZCV);
     for i in 0..NVEC {
         f.v128c([0; 16]);
-        f.ls(V0 + i);
+        f.gs(G_V0 + i);
     }
+    f.lg(SP);
+    f.gs(G_SP);
     f.end();
 
     // Where the table is and how wide it is now, which the host rewrites when it grows it between
@@ -2033,15 +2046,15 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     if layout.trace {
         for i in 0..31u32 {
             f.i32c(SHADOW as i32 + (i as i32) * 8);
-            f.lg(X0 + i);
+            f.gg(G_X0 + i);
             f.mem(I64_STORE, 3, 0);
         }
         f.i32c(SHADOW_SP as i32);
-        f.lg(SP);
+        f.gg(G_SP);
         f.mem(I64_STORE, 3, 0);
         for i in 0..NVEC {
             f.i32c((SHADOW_V0 + i as u64 * 16) as i32);
-            f.lg(V0 + i);
+            f.gg(G_V0 + i);
             f.simd_mem(simd::V128_STORE, 4, 0);
         }
         f.i32c(SHADOW_PC as i32);
@@ -2158,14 +2171,6 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.i32c(SHADOW_PC as i32);
     f.lg(PC);
     f.mem(I64_STORE, 3, 0);
-    for i in 0..31u32 {
-        f.lg(X0 + i);
-    }
-    f.lg(SP); // sp
-    f.lg(NZCV); // nzcv
-    for i in 0..NVEC {
-        f.lg(V0 + i);
-    }
     f.lg(ENTRY); // entry block
     f.lg(IDX); // table slot, popped by call_indirect last
     f.op(CALL_INDIRECT);
@@ -2173,14 +2178,6 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     uleb(&mut f.body, 0);
 
     f.ls(NEXT); // next
-    for i in (0..NVEC).rev() {
-        f.ls(V0 + i);
-    }
-    f.ls(NZCV); // nzcv
-    f.ls(SP); // sp
-    for i in (0..31u32).rev() {
-        f.ls(X0 + i);
-    }
 
     // A region handed back a next pc of zero: the guest stopped, either because a syscall wants the
     // host or because it jumped to an address no block starts at. Status 1 says so; 2 is a pc that
@@ -2202,19 +2199,19 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
 
     for i in 0..31u32 {
         f.i32c(SHADOW as i32 + (i as i32) * 8);
-        f.lg(X0 + i);
+        f.gg(G_X0 + i);
         f.mem(I64_STORE, 3, 0);
     }
     f.i32c(SHADOW_SP as i32);
-    f.lg(SP);
+    f.gg(G_SP);
     f.mem(I64_STORE, 3, 0);
     for i in 0..NVEC {
         f.i32c((SHADOW_V0 + i as u64 * 16) as i32);
-        f.lg(V0 + i);
+        f.gg(G_V0 + i);
         f.simd_mem(simd::V128_STORE, 4, 0);
     }
     f.i32c(SHADOW_NZCV as i32);
-    f.lg(NZCV);
+    f.gg(G_NZCV);
     f.mem(I64_STORE, 3, 0);
     f.i32c(SHADOW_PC as i32);
     f.lg(PC);
@@ -2772,6 +2769,7 @@ impl<'a> RegionEmitter<'a> {
         f.locals = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32,
         ];
+        f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY });
         RegionEmitter {
             f,
             region,
@@ -2974,35 +2972,19 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
-    /// Results are (33 x i64, i32 next pc), so the register file goes first and the next pc last.
-    fn begin_return(&mut self) {
-        for r in 0..NR {
-            self.f.lg(r);
-        }
-        for r in 0..NVEC {
-            self.f.lg(NVEC0 + r);
-        }
-    }
-
-    fn end_return(&mut self) {
+    fn emit_return_const(&mut self, target: u64) {
+        self.handed.insert(target);
+        self.f.i64c(target as i64);
         self.f.op(RETURN);
     }
 
-    fn emit_return_const(&mut self, target: u64) {
-        self.handed.insert(target);
-        self.begin_return();
-        self.f.i64c(target as i64);
-        self.end_return();
-    }
-
     fn emit_return_reg(&mut self, r: u32) {
-        self.begin_return();
         if r == 31 {
             self.f.i64c(0);
         } else {
             self.f.lg(r);
         }
-        self.end_return();
+        self.f.op(RETURN);
     }
 
     fn emit_jump(&mut self, target: u64) {
@@ -3056,9 +3038,8 @@ impl<'a> RegionEmitter<'a> {
         self.f.i32c(SHADOW_RESUME as i32);
         self.f.i64c(target as i64);
         self.f.mem(I64_STORE, 3, 0);
-        self.begin_return();
         self.f.i64c(0);
-        self.end_return();
+        self.f.op(RETURN);
         self.close_if();
         self.close_if();
     }
@@ -3155,11 +3136,10 @@ impl<'a> RegionEmitter<'a> {
                 self.f.ls(L_T0);
                 self.f.lg(L_TI);
                 self.open_if();
-                self.begin_return();
                 // A region that returns a zero next pc is what stops the run loop, and the host
                 // resumes this process with x0 holding the syscall's answer.
                 self.f.i64c(0);
-                self.end_return();
+                self.f.op(RETURN);
                 self.close_if();
                 if self.f.body.last() == Some(&UNREACHABLE) {}
                 self.f.lg(L_T0);
