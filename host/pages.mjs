@@ -153,6 +153,10 @@ export class Mach {
     /// Where the lookup reads the table's base and mask, what it finds there now, and how many of
     /// its slots hold an entry. A table that grows past three quarters full is doubled.
     this.tableAt = meta.table_at;
+    /// How many times the dispatcher handed back a pc it had no word for, which is one page
+    /// translation each: `KOINEVM_CENSUS` prints it, and it is the price of a table that only holds
+    /// the pcs its code hands over.
+    this.misses = 0;
     this.reload(Number(meta.table_live ?? 0));
   }
 
@@ -399,7 +403,7 @@ export class Mach {
       const page = this.pageInstances.get(key);
       if (page) {
         for (const region of page.source.regions) {
-          for (const block of region.blocks) this.clearDispatch(block);
+          for (const [, block] of region.slots) this.clearDispatch(block);
         }
         this.pageInstances.delete(key);
       }
@@ -419,6 +423,7 @@ export class Mach {
   }
 
   async translateAndResume(pc) {
+    this.misses += 1;
     const T = [performance.now()];
     const image = this.kernel.space.imageOf(pc);
     const imageBase = image ? image.base : 0;
@@ -466,7 +471,7 @@ export class Mach {
         }
         if (process.env.KOINEVM_TRACE_REGIONS) {
           for (const region of page.regions) {
-            const blocks = region.blocks.map((b) => b.toString(16)).join(" ");
+            const blocks = region.slots.map(([, b]) => b.toString(16)).join(" ");
             console.error(`  region 0x${region.entry.toString(16)}: ${blocks}`);
           }
         }
@@ -502,8 +507,8 @@ export class Mach {
       // The pc that asked for the page is the only entry here the image did not name, so it is the
       // one a census will want to tell apart from the page's own entry points.
       const entry = region.entry === pc ? CAT_PAGE_TARGET : CAT_PAGE_OTHER;
-      for (let b = 0; b < region.blocks.length; b++) {
-        this.dispatch(region.blocks[b], base + i, b, b === 0 ? entry : CAT_PAGE_OTHER);
+      for (const [b, at] of region.slots) {
+        this.dispatch(at, base + i, b, b === 0 ? entry : CAT_PAGE_OTHER);
       }
     }
     T.push(performance.now());

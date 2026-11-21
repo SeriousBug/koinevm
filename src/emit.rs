@@ -7985,8 +7985,9 @@ fn rf(r: u32) -> bool {
 /// One region a page module carries, in the order its dispatch slots were assigned.
 pub struct PageRegion {
     pub entry: u64,
-    /// Block start addresses, in block index order.
-    pub blocks: Vec<u64>,
+    /// The blocks that get a dispatch word, as `(index, address)`: the index is the position in the
+    /// region's `br_table`, and the address is the pc the word is keyed on.
+    pub slots: Vec<(u32, u64)>,
 }
 
 pub struct PageOutput {
@@ -8061,23 +8062,28 @@ pub fn translate_page(
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    // A page keeps a slot for every block it holds, not just the ones it hands over: the page is
-    // small, and the address that asks for it is the only one the host has been told about, so a
-    // second entry into the same page would otherwise be translated a second time.
-    let (bodies, failed, _) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
+    let (bodies, failed, handed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
     let mut out_regions = Vec::new();
     for (i, (region, body)) in regions.iter().zip(bodies).enumerate() {
         let id = m.add_func(ty_region);
         *m.func_mut(id) = body;
         m.exports.push((format!("r{i}"), 0, id));
-        // A region that only became a trap claims its first block and nothing else.
-        let blocks: Vec<u64> = region
+        // The same rule the image's table is built by: a word for a region's first block, for a block
+        // that is an entry point, and for a pc the page's code hands back. The rest are reached by a
+        // `br` inside the page, and a `br` to one of them costs a page translation of its own, which
+        // is the price the census says is worth paying for the slots it saves.
+        let keep = if failed[i] { 1 } else { region.blocks.len() };
+        let slots: Vec<(u32, u64)> = region
             .blocks
             .iter()
-            .take(if failed[i] { 1 } else { region.blocks.len() })
-            .map(|b| b.addr)
+            .enumerate()
+            .take(keep)
+            .filter(|(bi, b)| {
+                *bi == 0 || (!failed[i] && (handed.contains(&b.addr) || stops.contains(&b.addr)))
+            })
+            .map(|(bi, b)| (bi as u32, b.addr))
             .collect();
-        out_regions.push(PageRegion { entry: region.blocks[0].addr, blocks });
+        out_regions.push(PageRegion { entry: region.blocks[0].addr, slots });
     }
     unsupported.sort();
     Ok(PageOutput { wasm: m.encode(), regions: out_regions, unsupported })

@@ -92,14 +92,15 @@ names it. `KOINEVM_CENSUS=1` prints the table when the run ends, one row per rea
 | data word | 12 | 88 |
 | returned pc | 8,862 | 84,803 |
 | page target | 289 | 289 |
-| page other | 931 | 29,142 |
+| page other | 931 | 11,970 |
 
 Two things it says. Return addresses are 84,803 of those slots, one per call site and per jump across
 regions, and the run dispatches to 8,862 of them; entry points are a twelfth of the table and are used
 unevenly (`git status` reaches 58 of its 1,721 unwind-table starts and 664 of its 4,698 call
-targets, and `python3` 476 and 1,044). And the blocks a page translated at run time takes beside the
-address that asked for it are a fifth to a quarter of the table at 2-4% use: every page module slots
-all of its blocks, and the guest dispatches to the entry it wanted.
+targets, and `python3` 476 and 1,044). And a page translated at run time takes 289 slots for the
+addresses that asked for it and 11,970 for the rest of its blocks, of which the run dispatches to
+931: a page module follows the same rule the image does, and the slots that rule leaves out cost a
+page translation only where a `br` lands on one.
 
 ## Growing it
 
@@ -128,11 +129,22 @@ The risk is `br`, and only `br`. A switch compiles to a table of addresses in re
 targets are places inside a function, which no static set of ours names. Those blocks have no slot,
 and the cost is the fallback: the lookup misses, the host translates the page the pc is on, inserts
 an entry, and the entry stays for the rest of the process. So an unnamed target costs one page
-translation the first time and nothing after it, not one per execution. Measured: `python3 -c
-'print(sum(range(100)))'` asks for 289 pages with the table trimmed and 286 with every block
-slotted, `git status` and a loop in bash the same either way. `tests/tables.sh` is the fixture for
-it: a sixteen-arm `switch` and a `goto *` through addresses the image keeps in data, where the first
-asks for sixteen pages while the guest runs, one per arm, and the second asks for none. The trade is
+translation the first time and nothing after it, not one per execution.
+
+That price, measured over five programs with the page modules trimmed the same way as the image, is
+between nothing and five extra translations in a whole run, for a tenth to a quarter of the table:
+
+| | slots before | slots now | misses before | misses now |
+|---|---:|---:|---:|---:|
+| `python3 -c 'print(sum(range(200000)))'` | 121,905 | 104,733 | 289 | 289 |
+| `git status` of a small repo | 109,788 | 98,596 | 79 | 79 |
+| `rg -c . /etc/services` | 81,347 | 64,023 | 201 | 206 |
+| a bash loop of 2,000 iterations | 50,962 | 38,448 | 104 | 104 |
+| `nvim --version` | 128,285 | 108,640 | 322 | 323 |
+
+`tests/tables.sh` is the fixture for it: a sixteen-arm `switch` and a `goto *` through addresses the
+image keeps in data, where the first asks for sixteen pages while the guest runs, one per arm, and
+the second asks for none. The trade is
 about how many distinct unnamed targets a program has, and the price of each is a page module
 compile - of the whole page the target is on, since that is the unit the host caches a translation
 by, so several unnamed targets in one page are several translations of it.

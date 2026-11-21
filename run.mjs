@@ -68,6 +68,7 @@ function census(proc) {
   );
   for (const line of lines) console.error(line);
   console.error(`  ${"all".padEnd(16)} ${String(used).padStart(9)}/${String(total).padStart(9)}`);
+  console.error(`  ${mach.misses} pcs had no slot and were translated as a page`);
 }
 
 // The last `n` dispatched pcs, which a module translated with --trace keeps in a ring.

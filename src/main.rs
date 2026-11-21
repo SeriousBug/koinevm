@@ -469,12 +469,15 @@ fn run(args: &[String]) -> Result<(), String> {
                                     .regions
                                     .iter()
                                     .map(|r| {
-                                        let blocks: Vec<String> =
-                                            r.blocks.iter().map(|b| b.to_string()).collect();
+                                        let slots: Vec<String> = r
+                                            .slots
+                                            .iter()
+                                            .map(|(i, a)| format!("[{i},{a}]"))
+                                            .collect();
                                         format!(
-                                            "{{\"entry\":{},\"blocks\":[{}]}}",
+                                            "{{\"entry\":{},\"slots\":[{}]}}",
                                             r.entry,
-                                            blocks.join(",")
+                                            slots.join(",")
                                         )
                                     })
                                     .collect();
@@ -522,9 +525,12 @@ fn run(args: &[String]) -> Result<(), String> {
                                 .regions
                                 .iter()
                                 .map(|r| {
-                                    let blocks: Vec<String> =
-                                        r.blocks.iter().map(|b| b.to_string()).collect();
-                                    format!("{{\"entry\":{},\"blocks\":[{}]}}", r.entry, blocks.join(","))
+                                    let slots: Vec<String> = r
+                                        .slots
+                                        .iter()
+                                        .map(|(i, a)| format!("[{i},{a}]"))
+                                        .collect();
+                                    format!("{{\"entry\":{},\"slots\":[{}]}}", r.entry, slots.join(","))
                                 })
                                 .collect();
                             // A gap is an address in the address space, which is what the host has
