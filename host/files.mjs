@@ -592,6 +592,18 @@ export class Files {
     return n;
   }
 
+  /// A descriptor's copy for a forked child. Everything but an epoll is the same open file
+  /// description, which the child and the parent then share. An epoll's registrations are copied
+  /// instead: a close takes the descriptor out of every epoll it was registered in, and a child that
+  /// exits must not take the parent's event loop apart on its way out.
+  copyForFork(entry) {
+    const copy = this.copyEntry(entry);
+    if (entry.interests) {
+      copy.interests = new Map([...entry.interests].map(([fd, i]) => [fd, { ...i }]));
+    }
+    return copy;
+  }
+
   /// dup3: make `newfd` another descriptor on the same open file description, closing it first.
   dup3(oldfd, newfd, cloexec) {
     const entry = this.map.get(oldfd);

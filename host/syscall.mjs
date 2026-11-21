@@ -440,7 +440,7 @@ export class Kernel {
       free: this.space.free.map((s) => ({ ...s })),
       images: this.space.images.map((i) => ({ ...i })),
       regions: this.space.regions.map((r) => ({ ...r })),
-      fds: new Map([...this.files.map].map(([fd, entry]) => [fd, this.files.copyEntry(entry)])),
+      fds: new Map([...this.files.map].map(([fd, entry]) => [fd, this.files.copyForFork(entry)])),
       nextFd: this.files.next,
       cwd: this.files.cwd,
       ids: { ...this.ids, groups: [...this.ids.groups] },
