@@ -282,9 +282,9 @@ pub struct Output {
     pub unsupported: Vec<(u64, String)>,
     /// Where the dynamic loader was placed, or zero when the program has none.
     pub interp_base: u64,
-    /// The image pages that hold a block, sorted: the ones whose dispatch words this translation
-    /// wrote. A page the guest makes writable afterwards has to have those words cleared, and only
-    /// the translator knows where a block starts, so the list travels with the module.
+    /// The image pages that hold a block, sorted, which are the ones a dispatch word may have been
+    /// written for. A page the guest makes writable afterwards has to have those words cleared, and
+    /// only the translator knows where a block starts, so the list travels with the module.
     pub pages: Vec<u64>,
     /// The map the host has to maintain: where the page table is, where the heap and `mmap` areas
     /// start, and where the stack ends. The host reports these rather than assuming them.
@@ -383,11 +383,31 @@ fn page_align(x: u64) -> u64 {
 /// Kick off at one block start, or any pc inside a block that the dispatcher can resume at.
 /// Open addressing with linear probing, so a probe only has to skip slots taken by other blocks that
 /// hashed to the same index.
-fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>, u32, u64), String> {
+///
+/// A slot is for a pc the dispatcher can be given, not for every block: a branch to another block of
+/// the same region is a `br` and never becomes a value. So a block gets one when it is an entry point
+/// - an indirect call names one from a register - or when the emitted code hands its pc over, which
+/// is what `handed` holds. A pc with no slot is not an error: the lookup misses, the host translates
+/// the page it is on, and the entry that page's region takes is there for the rest of the process.
+fn build_dispatch_table(
+    regions: &[Region],
+    failed: &[bool],
+    handed: &BTreeSet<u64>,
+    entries: &BTreeSet<u64>,
+) -> Result<(Vec<u8>, u32, u64), String> {
+    // A region that only became a trap holds its first block and nothing else.
+    let slot_of = |region: &Region, bad: bool, block_idx: usize| {
+        let addr = region.blocks[block_idx].addr;
+        block_idx == 0 || (!bad && (handed.contains(&addr) || entries.contains(&addr)))
+    };
     let blocks: usize = regions
         .iter()
         .zip(failed)
-        .map(|(r, &bad)| if bad { 1 } else { r.blocks.len() })
+        .map(|(r, &bad)| {
+            (0..if bad { 1 } else { r.blocks.len() })
+                .filter(|&i| slot_of(r, bad, i))
+                .count()
+        })
         .sum();
     // Two slots per block keeps the probes short, and the count is rounded up to a power of two so
     // that the mask that names a slot is one. This only has to hold the initial image: the host
@@ -414,6 +434,9 @@ fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>,
             return Err(format!("{keep} blocks in one region exceeds the {BLOCK_MASK} a dispatch word holds"));
         }
         for (block_idx, block) in region.blocks.iter().enumerate().take(keep) {
+            if !slot_of(region, failed[region_idx], block_idx) {
+                continue;
+            }
             let key = block.addr >> 2;
             let mut slot = (key & mask as u64) as usize;
             loop {
@@ -1152,7 +1175,7 @@ pub fn translate(
     }
     let mut instructions = 0usize;
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
+    let (bodies, failed, handed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
     let mut region_func_ids = Vec::new();
     for (region, body) in regions.iter().zip(bodies) {
         instructions += region.blocks.iter().map(|b| b.insns.len()).sum::<usize>();
@@ -1164,7 +1187,8 @@ pub fn translate(
     m.table_min = region_func_ids.len() as u32;
     m.table_max = Some(TABLE_SLOTS_MAX);
     m.elems.push((0, region_func_ids.clone()));
-    let (table_bytes, table_mask, table_live) = build_dispatch_table(&regions, &failed)?;
+    let (table_bytes, table_mask, table_live) =
+        build_dispatch_table(&regions, &failed, &handed, &stops)?;
     *m.func_mut(run_id) = emit_run(&ids, &layout, ty_run);
     // The arena the lookup reads: where the table is and how wide, and then the table itself.
     let mut at: Vec<u8> = Vec::with_capacity(8);
@@ -2521,7 +2545,7 @@ fn region_body(
     layout: &Layout,
     ids: &Ids,
     unsupported: &mut Vec<(u64, String)>,
-) -> Result<Func, String> {
+) -> Result<(Func, BTreeSet<u64>), String> {
     let mut first = Vec::new();
     match RegionEmitter::new(region, layout, ids, &mut first).emit() {
         Ok(body) => {
@@ -2573,15 +2597,17 @@ fn emit_regions(
     ids: &Ids,
     ty_region: u32,
     unsupported: &mut Vec<(u64, String)>,
-) -> (Vec<Func>, Vec<bool>) {
+) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>) {
     let mut bodies = Vec::with_capacity(regions.len());
     let mut failed = Vec::with_capacity(regions.len());
+    let mut handed = BTreeSet::new();
     for region in regions {
         let entry = region.blocks[0].addr;
         match region_body(region, layout, ids, unsupported) {
-            Ok(body) => {
+            Ok((body, pcs)) => {
                 bodies.push(body);
                 failed.push(false);
+                handed.extend(pcs);
             }
             Err(e) => {
                 unsupported.push((entry, e));
@@ -2590,7 +2616,7 @@ fn emit_regions(
             }
         }
     }
-    (bodies, failed)
+    (bodies, failed, handed)
 }
 
 /// The address an instruction sits at is the key its refusal is recorded under, so the message
@@ -2608,6 +2634,9 @@ struct RegionEmitter<'a> {
     layout: &'a Layout,
     ids: &'a Ids,
     unsupported: &'a mut Vec<(u64, String)>,
+    /// Every pc this region hands the dispatcher: what it returns, and the return addresses a `ret`
+    /// produces. Each one needs a dispatch slot, and a block that is not here needs none.
+    handed: BTreeSet<u64>,
     open: u32,
     cur_pc: u64,
     /// Whether the instruction being emitted is a 64-bit vector form, whose destination keeps the
@@ -2626,10 +2655,20 @@ impl<'a> RegionEmitter<'a> {
         f.locals = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32,
         ];
-        RegionEmitter { f, region, layout, ids, unsupported, open: 0, cur_pc: 0, narrow: false }
+        RegionEmitter {
+            f,
+            region,
+            layout,
+            ids,
+            unsupported,
+            handed: BTreeSet::new(),
+            open: 0,
+            cur_pc: 0,
+            narrow: false,
+        }
     }
 
-    fn emit(mut self) -> Result<Func, String> {
+    fn emit(mut self) -> Result<(Func, BTreeSet<u64>), String> {
         let n = self.region.blocks.len();
         self.f.lg(P_ENTRY);
         self.f.ls(L_PC);
@@ -2682,7 +2721,7 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.end();
         self.f.op(UNREACHABLE);
-        Ok(self.f)
+        Ok((self.f, self.handed))
     }
 
     fn emit_block(&mut self, i: usize) -> Result<(), String> {
@@ -2832,6 +2871,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit_return_const(&mut self, target: u64) {
+        self.handed.insert(target);
         self.begin_return();
         self.f.i64c(target as i64);
         self.end_return();
@@ -2874,6 +2914,8 @@ impl<'a> RegionEmitter<'a> {
     /// the control flow graph splits. Leaving by returning a pc is the same exit a syscall takes, so
     /// the host answers it with a pc of its own choosing.
     fn poll(&mut self, target: u64) {
+        // The run stops here and the host resumes at the target, which the dispatcher is then given.
+        self.handed.insert(target);
         self.f.lg(L_POLL);
         self.f.i32c(1);
         self.f.op(I32_SUB);
@@ -2912,6 +2954,7 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::Bl { offset } => {
                 let t = (addr as i64 + offset) as u64;
+                self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
                 self.emit_return_const(t);
@@ -2961,11 +3004,14 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::Br { rn } | Insn::Ret { rn } => self.emit_return_reg(rn),
             Insn::Blr { rn } => {
+                self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
                 self.emit_return_reg(rn);
             }
             Insn::Svc => {
+                // The host resumes the process at the instruction after the call.
+                self.handed.insert(addr + 4);
                 // The host side reports which instruction called it, which is how a failing
                 // syscall is traced back to the guest code that asked for it.
                 self.f.i32c(SHADOW_PC as i32);
@@ -7951,7 +7997,10 @@ pub fn translate_page(
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
+    // A page keeps a slot for every block it holds, not just the ones it hands over: the page is
+    // small, and the address that asks for it is the only one the host has been told about, so a
+    // second entry into the same page would otherwise be translated a second time.
+    let (bodies, failed, _) = emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported);
     let mut out_regions = Vec::new();
     for (i, (region, body)) in regions.iter().zip(bodies).enumerate() {
         let id = m.add_func(ty_region);

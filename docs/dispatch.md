@@ -27,9 +27,20 @@ that the lookup loads before it probes, because the host moves the table when it
 
 ## What fills it
 
-One slot per block start. A block is a run of guest instructions with one way in and one way out: it
-ends at the first instruction that transfers control. Every place something can jump to must start a
-block, because a wasm branch can only name a label, and a label only exists at a block start.
+A block is a run of guest instructions with one way in and one way out: it ends at the first
+instruction that transfers control. Every place something can jump to must start a block, because a
+wasm branch can only name a label, and a label only exists at a block start.
+
+A block belongs to one region: the first one whose discovery reaches it. Entry points are taken real
+ones first - the ELF entries, function symbols, call targets and the unwind tables - and the
+addresses only a stored value reaches last, so a guess can only claim code that nothing better did.
+A later region that reaches a block another already holds stops there and takes the dispatcher to it
+instead of emitting a second copy. One start used to be one block in every region that reached it:
+bun discovered 10,548,016, `/usr/bin/git` 237,262 for 172,561 distinct addresses, `python3` 210,987
+for 204,559, `/bin/cat` 9,431 for 8,117. The copies cost more than their bytes, because a region
+ends where the next one begins and every exit shuffles the register file through the dispatcher:
+git was 897,381 instructions emitted for 668,056 distinct ones, gh 5,066,681 for 3,351,894, bun
+46,077,209 for 17,535,343.
 
 That makes the count large for a big program. bun's `.text` is 84 MB:
 
@@ -45,20 +56,26 @@ That makes the count large for a big program. bun's `.text` is 84 MB:
 Two instructions per block. Every conditional adds two starting points, the place it jumps to and the
 place after it, and every call adds its target and its return address.
 
-A block belongs to one region: the first one whose discovery reaches it. Entry points are taken real
-ones first - the ELF entries, function symbols, call targets and the unwind tables - and the
-addresses only a stored value reaches last, so a guess can only claim code that nothing better did.
-A later region that reaches a block another already holds stops there and takes the dispatcher to it
-instead of emitting a second copy. One start used to be one block in every region that reached it:
-bun discovered 10,548,016, `/usr/bin/git` 237,262 for 172,561 distinct addresses, `python3` 210,987
-for 204,559, `/bin/cat` 9,431 for 8,117. The copies cost more than their bytes, because a region
-ends where the next one begins and every exit shuffles the register file through the dispatcher:
-git was 897,381 instructions emitted for 668,056 distinct ones, gh 5,066,681 for 3,351,894.
+Not every block needs a slot. A slot is for a pc the dispatcher can be given, and a branch to another
+block of the same region is a `br` to that block's label: the address never becomes a value. What can
+be given to the dispatcher is narrower, and the emitter records it as it goes:
 
-The table is two slots per block, rounded up to a power of two, because it is open-addressed and the
-probes have to be short. By that rule bun asks for 2^24 slots, 268 MB of a table that holds 4,211,728
-entries. For scale, gh is 3,351,894 instructions in 39,090 regions and takes a 2^22-slot table, 33 MB
-of its 336 MB module (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
+- every region's first block, because an indirect call (`blr`, a function pointer in data) names a
+  function from a register and nothing static says which,
+- every block that is an entry point for the same reason: a function symbol, a call target, an
+  address built by `adrp` + `add` or stored in writable data,
+- every pc a region returns (`emit_jump` outside the region, call targets, syscall fallthroughs, the
+  target a poll resumes at),
+- every post-`bl`/`blr` address, because a `ret` produces them from a register.
+
+For `/usr/bin/git` that is 90,396 of its 172,561 block starts, for gh 315,452 of 778,489, for
+python3 92,474 of 204,559, for bun 1,531,546 of 4,211,728. A pc with no slot is not an error: the
+lookup misses and the pc takes the fallback described below.
+
+The table is two slots per entry, rounded up to a power of two, because it is open-addressed and the
+probes have to be short. By that rule bun asks for 2^22 slots, 64 MB of a 1.37 GB module, and gh for
+2^20, 16 MB of 336 MB (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
+Before entries were counted rather than blocks, those two were 268 MB and 33 MB.
 
 ## Growing it
 
@@ -81,51 +98,16 @@ than a wrong answer. `KOINEVM_TRACE_TABLE=1` prints each growth.
 The arena ends at `MMAP_BASE` (0x4000_0000), so 2^25 slots of 16 bytes is the largest table there is,
 and the arena is inside the first 4 GiB memory, which every module carries whatever else it does.
 
-## What it costs, and what stops bun
-
-V8 refuses any module over 1 GiB, measured: `buffer source exceeds
-maximum size of 1073741824`, and 800 MB compiles while 1.6 GB does not load at all. It also caps a
-module at 1,000,000 functions, which is one per region. At 80 bytes of wasm per instruction, bun's
-21M instructions are about 1.6 GB of code, so a whole-image translation of bun cannot exist whatever
-the table holds. `biome` fails at `new WebAssembly.Module` for what looks like the same reason.
-
-bun translates in 9 seconds into a 1.48 GB module, 17,535,343 instructions in 85,910 regions,
-against a `.text` of 20,989,529 words. Before a block belonged to one region the same translation
-was 3.43 GB and 46,077,209 instructions, 2.2x the words the image holds, because a pointer entry
-inside a function made the discovery walk re-emit the rest of that function. The table is 268 MB of
-what is left, a fifth of it, and the code is 1.14 GB: still over the limit, so the whole-image path
-cannot carry bun however small the table gets.
-
-The way through that is the mechanism the host already uses for a library the guest jumps into:
-translate the entry page, then every other page the first time control reaches it. Blocks, slots,
-module bytes and translation time then follow the code that runs rather than the code in the file.
-The cost is one page translation per page reached, which is why the whole-image path should stay for
-images that fit comfortably inside the module limit.
-
-## Making the table smaller
-
-A slot is only needed for a pc the dispatcher can be handed, and the dispatcher is not involved in
-most jumps. A branch whose target is another block of the same region is a wasm `br` to that block's
-label: the address never becomes a value. What the emitted code hands over is narrower:
-
-- the entry,
-- every pc a region returns (`emit_jump` outside the region, call targets, syscall fallthroughs),
-- every post-`bl`/`blr` address, because a `ret` produces them from a register,
-- every address a computed jump can reach that we can name statically: function symbols, code
-  addresses in writable data, `adrp` + `add` constants.
-
-For bun that set is about 1.16M addresses: 63,351 call targets, 1,100,201 post-call addresses, 703
-syscall fallthroughs, plus the entry and the pointer entries. A tenth of the block starts. A table
-for those is 2^22 slots at two per entry, 64 MiB at the size a slot is now, and it is smaller than
-what gh takes today.
+## What a pc without a slot costs
 
 The risk is `br`, and only `br`. A switch compiles to a table of addresses in read-only data, and the
-targets are places inside a function, which no static set of ours names. Those blocks would get no
-slot, and the cost of that is the fallback: the lookup misses, the host translates the page the pc is
-on, inserts an entry, and the entry stays for the rest of the process. So an unnamed target costs one
-page translation the first time and nothing after it, not a translation per execution. The trade is
-therefore about how many distinct unnamed targets a program has, and the price of each is a page
-module compile.
+targets are places inside a function, which no static set of ours names. Those blocks have no slot,
+and the cost is the fallback: the lookup misses, the host translates the page the pc is on, inserts
+an entry, and the entry stays for the rest of the process. So an unnamed target costs one page
+translation the first time and nothing after it, not one per execution. Measured: `python3 -c
+'print(sum(range(100)))'` asks for 289 pages with the table trimmed and 286 with every block
+slotted, `git status` and a loop in bash the same either way. The trade is about how many distinct
+unnamed targets a program has, and the price of each is a page module compile.
 
 Three ways to answer that, none of them done:
 
@@ -136,11 +118,45 @@ Three ways to answer that, none of them done:
    and can split real blocks if they are allowed to become entries, so they would have to be filtered
    against addresses that already start a block.
 3. Leave the unnamed ones on the fallback, which is correct today and already the path a jump into an
-   untranslated library page takes.
+   untranslated library page takes. This is what the table does now.
 
-Neither helps code that builds its jump tables in memory, such as a JavaScript engine's own JIT:
+None of them helps code that builds its jump tables in memory, such as a JavaScript engine's own JIT:
 those pages are generated code and already go through the lazy path.
 
-Two smaller multipliers, independent of any of that: a slot can be 8 bytes when the guest's address
-space is a single 4 GiB chunk, since the 64-bit tag only exists to tell two pcs 4 GiB apart; and one
-and a quarter slots per entry rather than two still leaves short probes.
+## What a region exit costs
+
+Every pc a region hands over costs the 65 wasm values the ABI passes: 33 `local.get` for the integer
+file, 32 for the vector file, then the next pc and a `return`, about 135 bytes at every exit site.
+Over a whole image that is 10.2 MB of git's 61 MB and 64.9 MB of gh's 336 MB: after the instructions
+themselves, which are 84% of the module, calls and returns are where the bytes go.
+
+A `return_call_indirect` straight to the next region would not save those bytes, because a tail call
+pushes its arguments in the caller too. What would is a signature that carries fewer registers, which
+needs several region types and a dispatch word that names one, or leaving the guest's state in linear
+memory, which costs a load and a store per instruction instead.
+
+## What it costs, and what stops bun
+
+V8 refuses any module over 1 GiB, measured: `buffer source exceeds
+maximum size of 1073741824`, and 800 MB compiles while 1.6 GB does not load at all. It also caps a
+module at 1,000,000 functions, which is one per region. At 80 bytes of wasm per instruction, bun's
+21M instructions are about 1.6 GB of code, so a whole-image translation of bun cannot exist whatever
+the table holds. `biome` fails at `new WebAssembly.Module` for what looks like the same reason.
+
+bun translates in 9 seconds into a 1.37 GB module, 17,535,343 instructions in 85,910 regions,
+against a `.text` of 20,989,529 words. Before a block belonged to one region the same translation
+was 3.43 GB and 46,077,209 instructions, 2.2x the words the image holds, because a pointer entry
+inside a function made the discovery walk re-emit the rest of that function. The code is 1.19 GB of
+what is left: still over the limit, so the whole-image path cannot carry bun however small the table
+gets.
+
+The way through that is the mechanism the host already uses for a library the guest jumps into:
+translate the entry page, then every other page the first time control reaches it. Blocks, slots,
+module bytes and translation time then follow the code that runs rather than the code in the file.
+The cost is one page translation per page reached, which is why the whole-image path should stay for
+images that fit comfortably inside the module limit.
+
+Compilation follows module bytes on V8, measured on this machine: `new WebAssembly.Module` takes
+0.4 ms per MB when it decodes and defers the bodies, and 5 ms per MB with `--no-wasm-lazy-compilation`
+(186 ms and 2.3 s for gh's 458 MB). Halving a module's bytes halves the wait, and the percent of it
+that was a copy of code the image already held is the percent of the wait that is gone.
