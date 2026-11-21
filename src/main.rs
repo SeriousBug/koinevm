@@ -194,7 +194,8 @@ fn place(
     let meta = format!(
         concat!(
             "{{\"entry\":{},\"sp\":{},\"mem_pages\":{},\"chunks\":{},\"code_lo\":{},\"code_hi\":{},",
-            "\"pte_base\":{},\"table_base\":{},\"table_mask\":{},\"block_bits\":{},",
+            "\"pte_base\":{},\"table_base\":{},\"table_mask\":{},\"table_at\":{},\"table_live\":{},",
+            "\"block_bits\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
             "\"stack_floor\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
             "\"pages\":[{}],\"images\":[{}]}}\n"
@@ -208,6 +209,8 @@ fn place(
         res.map.pte_base,
         res.map.table_base,
         res.map.table_mask,
+        emit::TABLE_AT,
+        res.map.table_live,
         emit::BLOCK_BITS,
         res.map.heap_base,
         res.map.heap_limit,

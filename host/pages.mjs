@@ -20,6 +20,8 @@ const SHADOW_PC = 0x108;
 /// src/emit.rs.
 const ACCESS_HELPERS = 23;
 const TABLE_SLOT = 16;
+/// Where the dispatch arena ends, which is where `mmap` begins: `MMAP_BASE` in src/emit.rs.
+const TABLE_ARENA_END = 0x4000_0000;
 /// Bits of a dispatch word's payload the block index takes, and therefore the bits a region slot has
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
@@ -115,10 +117,11 @@ export class Mach {
     // A dispatch word is packed by a convention the translator and this host both hold, and a module
     // from a build that held a different one misreads every entry it holds: a cached module from an
     // older build is stale, and saying so is better than running it.
-    if (meta.block_bits !== BLOCK_BITS) {
+    if (meta.block_bits !== BLOCK_BITS || meta.table_at === undefined) {
       throw new Error(
-        `the module was translated with ${meta.block_bits} block bits in a dispatch word, this host ` +
-          `reads ${BLOCK_BITS}: it is from another build, and has to be translated again`,
+        `the module was translated with ${meta.block_bits} block bits in a dispatch word and no ` +
+          `table address, this host reads ${BLOCK_BITS}: it is from another build, and has to be ` +
+          `translated again`,
       );
     }
     this.instance = instance;
@@ -139,6 +142,19 @@ export class Mach {
     /// are the translator's, so forgetting one means clearing the slots it wrote.
     this.imagePages = meta.pages ?? [];
     this.view = new DataView(memory.buffer);
+    /// Where the lookup reads the table's base and mask, what it finds there now, and how many of
+    /// its slots hold an entry. A table that grows past three quarters full is doubled.
+    this.tableAt = meta.table_at;
+    this.reload(Number(meta.table_live ?? 0));
+  }
+
+  /// Take the table the guest's memory holds: the translation left one, a fork's child inherited its
+  /// parent's with the copy, and this host has moved it since whenever it grew.
+  reload(live) {
+    this.base = this.view.getUint32(this.tableAt, true);
+    this.mask = this.view.getUint32(this.tableAt + 4, true);
+    this.slots = this.mask + 1;
+    this.live = live;
   }
 
   /// The table a fork's child needs: the same slots holding regions that write to its own memory.
@@ -148,6 +164,7 @@ export class Mach {
     for (const [key, page] of parent.pageInstances) {
       this.instantiate(key, page.source, lineage.slotOf.get(key));
     }
+    this.reload(parent.live);
   }
 
   instantiate(key, source, base) {
@@ -185,15 +202,65 @@ export class Mach {
   probe(pc) {
     const key = Math.floor(pc / 4);
     const want = key + 1;
-    const slots = (this.meta.table_mask >>> 0) + 1;
-    let at = key % slots;
-    for (let n = 0; n < slots; n++) {
-      const addr = this.meta.table_base + at * TABLE_SLOT;
+    let at = key % this.slots;
+    for (let n = 0; n < this.slots; n++) {
+      const addr = this.base + at * TABLE_SLOT;
       const tag = this.view.getBigUint64(addr + 8, true);
       if (tag === BigInt(want) || tag === 0n) return { addr, tag, want };
-      at = (at + 1) % slots;
+      at = (at + 1) % this.slots;
     }
     throw new Error(`no room in the dispatch table for 0x${pc.toString(16)}`);
+  }
+
+  /// Double the table: build what it holds into twice the slots, then say where it went. The copy is
+  /// of live entries only, into memory no slot of the old table touches, and a rebuild from the
+  /// entries also mends any probe chain a cleared slot had cut.
+  ///
+  /// A key's new home is its old home or that plus the old slot count, because the mask only gains a
+  /// bit: the bit that decides is `log2(slots)` of `key + 1`, which the low word of the tag holds.
+  grow() {
+    const slots = this.slots * 2;
+    const bytes = slots * TABLE_SLOT;
+    const oldBegin = this.base;
+    const oldEnd = oldBegin + this.slots * TABLE_SLOT;
+    // Generations are taken from the bottom of the arena up, so a build never reads what it writes.
+    let at = oldEnd;
+    if (at + bytes > TABLE_ARENA_END) at = TABLE_BASE;
+    if ((at + bytes > oldBegin && at < oldEnd) || at + bytes > TABLE_ARENA_END) {
+      throw new Error(`the dispatch table cannot grow to ${slots} slots inside its arena`);
+    }
+    const view = this.view;
+    new Uint8Array(this.memory.buffer, at, bytes).fill(0);
+    const shift = 31 - Math.clz32(this.slots);
+    const mask = slots - 1;
+    // Slots are read and written a word at a time: half of them are empty, and a table at its
+    // largest is a hundred million words.
+    const empty = (o) => view.getUint32(o, true) === 0 && view.getUint32(o + 4, true) === 0;
+    for (let i = 0; i < this.slots; i++) {
+      const from = oldBegin + i * TABLE_SLOT;
+      const lo = view.getUint32(from + 8, true);
+      const hi = view.getUint32(from + 12, true);
+      if (lo === 0 && hi === 0) continue;
+      // Where the key hashes to, not where a probe left it: the low word of the tag is the key's low
+      // word plus one, and the mask is under 2^32, so the borrow out of a zero word only matters to
+      // bits no mask above 25 has.
+      const key = lo === 0 ? 0xffff_ffff : lo - 1;
+      const up = (key >>> shift) & 1;
+      let j = (key & (this.slots - 1)) + (up ? this.slots : 0);
+      while (!empty(at + j * TABLE_SLOT + 8)) j = (j + 1) & mask;
+      const to = at + j * TABLE_SLOT;
+      view.setUint32(to, view.getUint32(from, true), true);
+      view.setUint32(to + 8, lo, true);
+      view.setUint32(to + 12, hi, true);
+    }
+    this.base = at;
+    this.mask = mask;
+    this.slots = slots;
+    view.setUint32(this.tableAt, at, true);
+    view.setUint32(this.tableAt + 4, mask, true);
+    if (process.env.KOINEVM_TRACE_TABLE) {
+      console.error(`dispatch table: grown to ${slots} slots at 0x${at.toString(16)}, ${this.live} held`);
+    }
   }
 
   /// What the dispatch table says about a pc, for checking an insert against the answer.
@@ -203,10 +270,14 @@ export class Mach {
   }
 
   dispatch(pc, slot, block) {
+    // A translation fills the table to half when it is built, and three quarters is where the probes
+    // it saves cost more than the copy that avoids them.
+    if ((this.live + 1) * 4 > this.slots * 3) this.grow();
     const { addr, tag, want } = this.probe(pc);
     if (tag === BigInt(want)) return; // another page already claimed this address
     this.view.setUint32(addr, (((slot + 1) << BLOCK_BITS) | block) >>> 0, true);
     this.view.setBigUint64(addr + 8, BigInt(want), true);
+    this.live += 1;
     if (process.env.KOINEVM_DISPATCH_PC && pc === Number(process.env.KOINEVM_DISPATCH_PC)) {
       console.error(`dispatch 0x${pc.toString(16)} -> slot 0x${slot.toString(16)} block ${block}`);
     }
@@ -218,6 +289,7 @@ export class Mach {
     if (tag !== BigInt(want)) return;
     this.view.setUint32(addr, 0, true);
     this.view.setBigUint64(addr + 8, 0n, true);
+    this.live -= 1;
   }
 
   /// Whether the guest has written to the page at `at` since it was translated.

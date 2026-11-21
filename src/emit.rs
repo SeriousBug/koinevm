@@ -102,7 +102,7 @@ pub const ID_AA64ISAR0_VALUE: u64 = 0;
 //   0x00000000  control block: register shadow, trace ring
 //   0x00001000  soft page table, one byte per 4 KiB page (1 MiB, covers 4 GiB)
 //   0x00400000  images: non-PIE ET_EXEC link here, PIE and shared objects are placed here
-//   0x20000000  dispatch table arena (32 MiB: two slots for every block an image may hold)
+//   0x20000000  dispatch table arena (512 MiB, ending where `mmap` begins)
 //   ...         heap grows up from the end of the images, mmap areas grow down from the stack
 //   mem_size - stack reserve - 4 KiB   stack, growing down
 /// One PTE byte per 4 KiB page.
@@ -122,19 +122,27 @@ pub const TABLE_SLOT_SHIFT: u32 = 4;
 /// most 512 blocks, so twelve is eight times what one region can hold.
 pub const BLOCK_BITS: u32 = 12;
 pub const BLOCK_MASK: u32 = (1 << BLOCK_BITS) - 1;
-/// The smallest arena any image is given. The table is open-addressed, so it is two slots for every
-/// block the image holds and a power of two for the mask, and the host adds blocks later when it
-/// translates a page of a library the guest jumps into: the floor is what leaves room for those.
-pub const TABLE_MIN_SLOTS: u64 = 1 << 21;
-/// The most the arena may grow to. `cc1` is 1373914 blocks, which is more than the floor holds; at
-/// four slots a block a gigabyte of code would still fit, and no image this machine runs is that.
-pub const TABLE_MAX_SLOTS: u64 = 1 << 23;
+/// The smallest table any image is given. A table is two slots for every block its image holds,
+/// rounded to a power of two, and the floor is only there to keep a very small program's table from
+/// being resized the moment it jumps into glibc: the host grows it either way, so this is a floor on
+/// how often that happens rather than on what the image may contain.
+pub const TABLE_MIN_SLOTS: u64 = 1 << 14;
+/// The most the table may hold: the whole arena, from `TABLE_BASE` up to where `mmap` starts.
+pub const TABLE_MAX_SLOTS: u64 = (MMAP_BASE - TABLE_BASE) / TABLE_SLOT;
+/// Where the table's base and its slot mask sit, as two words, for the lookup to read before it
+/// probes. The host grows the table while the guest is stopped and doubling moves it, so neither can
+/// be a constant in the code the dispatcher runs.
+pub const TABLE_AT: u64 = 0x130;
 /// Regions in the wasm table: a dispatch word holds `slot + 1` in the twenty bits above the block.
 /// One million regions is twelve times what the largest library in the tree needs.
 pub const TABLE_SLOTS_MAX: u32 = (1 << (32 - BLOCK_BITS)) - 1;
 /// PoC simplification against a real kernel's randomized layout: images start at fixed addresses.
 /// The program at 4 MiB, its dynamic loader well above the heap, `mmap` in between.
 pub const IMAGE_BASE: u64 = 0x400000;
+/// The first page of the first chunk is the engine's: the register shadow, the trace ring and the
+/// scratch a straddling access copies through. An image is placed above it however low it was
+/// linked.
+pub const ENGINE_LOW: u64 = 0x1000;
 pub const INTERP_BASE: u64 = 0x1000_0000;
 pub const MMAP_BASE: u64 = 0x4000_0000;
 
@@ -288,6 +296,8 @@ pub struct MapInfo {
     /// The dispatch table, which the host patches when it translates a page at run time.
     pub table_base: u64,
     pub table_mask: u32,
+    /// The slots the translation filled, which is the load the host's table starts at.
+    pub table_live: u64,
     pub heap_base: u64,
     /// Where the heap has to stop: the loader, if there is one, sits above it.
     pub heap_limit: u64,
@@ -367,20 +377,17 @@ fn page_align(x: u64) -> u64 {
 }
 
 /// Kick off at one block start, or any pc inside a block that the dispatcher can resume at.
-/// Open addressing with linear probing; a block start is unique in `pc >> 2`, so no key repeats and
-/// a probe only has to skip slots taken by other blocks that hashed to the same index.
-fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>, u32), String> {
+/// Open addressing with linear probing, so a probe only has to skip slots taken by other blocks that
+/// hashed to the same index.
+fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>, u32, u64), String> {
     let blocks: usize = regions
         .iter()
         .zip(failed)
         .map(|(r, &bad)| if bad { 1 } else { r.blocks.len() })
         .sum();
-    // How many slots a run needs is not known when the program is translated: the host translates a
-    // page of a library the first time the guest jumps into it, and every block of it takes a slot.
-    // A table sized to the initial image fills up part way through a package manager and the insert
-    // that cannot find an empty slot has nowhere to go, so the arena is always the whole of it.
     // Two slots per block keeps the probes short, and the count is rounded up to a power of two so
-    // that the mask that names a slot is one.
+    // that the mask that names a slot is one. This only has to hold the initial image: the host
+    // grows the table while the guest runs, as the pages translated later fill it.
     let slots = (blocks as u64 * 2).next_power_of_two().max(TABLE_MIN_SLOTS);
     if slots > TABLE_MAX_SLOTS {
         return Err(format!(
@@ -388,6 +395,7 @@ fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>,
         ));
     }
     let mask = (slots - 1) as u32;
+    let mut live = 0u64;
     let mut table = vec![0u8; (slots * TABLE_SLOT) as usize];
     for (region_idx, region) in regions.iter().enumerate() {
         if region_idx + 1 > TABLE_SLOTS_MAX as usize {
@@ -406,17 +414,31 @@ fn build_dispatch_table(regions: &[Region], failed: &[bool]) -> Result<(Vec<u8>,
             let mut slot = (key & mask as u64) as usize;
             loop {
                 let at = slot * TABLE_SLOT as usize;
-                if u64::from_le_bytes(table[at + 8..at + 16].try_into().unwrap()) == 0 {
+                let tag = u64::from_le_bytes(table[at + 8..at + 16].try_into().unwrap());
+                if tag == 0 {
                     let payload = (((region_idx as u32) + 1) << BLOCK_BITS) | block_idx as u32;
                     table[at..at + 4].copy_from_slice(&payload.to_le_bytes());
                     table[at + 8..at + 16].copy_from_slice(&(key + 1).to_le_bytes());
+                    live += 1;
+                    break;
+                }
+                // Two regions can hold the same start, when one reaches an address across its
+                // bounds and another begins there: the entry stays one, and a region that
+                // translates wins over one that could only trap.
+                if tag == key + 1 {
+                    let held = u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) >> BLOCK_BITS;
+                    let held = (held as usize).saturating_sub(1);
+                    if failed.get(held) == Some(&true) && !failed[region_idx] {
+                        let payload = (((region_idx as u32) + 1) << BLOCK_BITS) | block_idx as u32;
+                        table[at..at + 4].copy_from_slice(&payload.to_le_bytes());
+                    }
                     break;
                 }
                 slot = (slot + 1) & mask as usize;
             }
         }
     }
-    Ok((table, mask))
+    Ok((table, mask, live))
 }
 
 /// One byte per 4 KiB page for the ranges this translator maps: engine memory, the images and the
@@ -1077,10 +1099,9 @@ pub fn translate(
     let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, false);
     let ty_run = m.ty(vec![I64, I64, I32], vec![I32]);
 
-    // The dispatch table is built once the regions are emitted, and only the run loop reads its
-    // mask, so the region bodies are emitted with a placeholder.
+    // The dispatch table is built from the emitted regions, so a region that had to become a trap
+    // still holds the one slot its first block would have taken.
     let layout = Layout {
-        table_mask: 0,
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
         allow_undefined: cfg.allow_undefined,
@@ -1112,8 +1133,13 @@ pub fn translate(
     m.table_min = region_func_ids.len() as u32;
     m.table_max = Some(TABLE_SLOTS_MAX);
     m.elems.push((0, region_func_ids.clone()));
-    let (table_bytes, table_mask) = build_dispatch_table(&regions, &failed)?;
-    *m.func_mut(run_id) = emit_run(&ids, &Layout { table_mask, ..layout }, ty_run);
+    let (table_bytes, table_mask, table_live) = build_dispatch_table(&regions, &failed)?;
+    *m.func_mut(run_id) = emit_run(&ids, &layout, ty_run);
+    // The arena the lookup reads: where the table is and how wide, and then the table itself.
+    let mut at: Vec<u8> = Vec::with_capacity(8);
+    at.extend_from_slice(&(TABLE_BASE as u32).to_le_bytes());
+    at.extend_from_slice(&table_mask.to_le_bytes());
+    m.data.push((TABLE_AT, at));
 
     for image in images.all() {
         for s in &image.segments {
@@ -1166,6 +1192,7 @@ pub fn translate(
             pte_base: plan.pte_base,
             table_base: TABLE_BASE,
             table_mask,
+            table_live,
             heap_base,
             // The heap grows up from the images and stops at whichever fixed thing is above it:
             // the loader when there is one, and never the dispatch arena.
@@ -1178,8 +1205,6 @@ pub fn translate(
 
 #[derive(Clone, Copy)]
 struct Layout {
-    /// Slot count minus one for the open-addressed dispatch table: `slot = (pc >> 2) & table_mask`.
-    table_mask: u32,
     bounds_check: bool,
     trace: bool,
     allow_undefined: bool,
@@ -1815,6 +1840,8 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.locals.push(I64); // dispatch slot -> 41
     f.locals.push(I32); // slot address -> 42
     f.locals.extend(vec![V128; NVEC as usize]); // v0..v31 -> 43..74
+    f.locals.push(I32); // dispatch table base -> 75
+    f.locals.push(I32); // dispatch table mask -> 76
     const NZCV: u32 = X0 + 31;
     const IDX: u32 = NZCV + 1;
     const NEXT: u32 = IDX + 1;
@@ -1825,6 +1852,8 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     const SLOTV: u32 = WANT + 1;
     const SLOTA: u32 = SLOTV + 1;
     const V0: u32 = SLOTA + 1;
+    const TBASE: u32 = V0 + NVEC;
+    const TMASK: u32 = TBASE + 1;
 
     // A resumed run takes the guest state the previous run left in the shadow, which is how the
     // host hands control back after it has translated the page the guest jumped into.
@@ -1862,6 +1891,15 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
         f.ls(V0 + i);
     }
     f.end();
+
+    // Where the table is and how wide it is now, which the host rewrites when it grows it between
+    // runs. Nothing moves them while a run is inside wasm, so one load covers every dispatch of it.
+    f.i32c(TABLE_AT as i32);
+    f.mem(I32_LOAD, 2, 0);
+    f.ls(TBASE);
+    f.i32c(TABLE_AT as i32 + 4);
+    f.mem(I32_LOAD, 2, 0);
+    f.ls(TMASK);
 
     f.block(); // $exit, depth from inside the loop's ifs = 2
     f.loop_();
@@ -1914,14 +1952,15 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.op(I64_ADD);
     f.ls(WANT); // want
     f.lg(KEY);
-    f.i64c(layout.table_mask as i64);
+    f.lg(TMASK);
+    f.op(I64_EXTEND_I32_U);
     f.op(I64_AND);
     f.wrap_i64();
     f.ls(IDX); // slot
 
     f.block(); // $found
     f.loop_();
-    f.i32c(TABLE_BASE as i32);
+    f.lg(TBASE);
     f.lg(IDX);
     f.i32c(TABLE_SLOT_SHIFT as i32);
     f.op(I32_SHL);
@@ -1956,7 +1995,7 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.lg(IDX);
     f.i32c(1);
     f.op(I32_ADD);
-    f.i32c(layout.table_mask as i32);
+    f.lg(TMASK);
     f.op(I32_AND);
     f.ls(IDX);
     f.br(0); // keep probing
@@ -7822,7 +7861,6 @@ pub fn translate_page(
         .collect();
     let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, true);
     let layout = Layout {
-        table_mask: 0,
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
         allow_undefined: cfg.allow_undefined,
