@@ -23,6 +23,7 @@ fail=0
 skip=0
 passes=()
 failures=()
+teardowns=()
 
 total=$(grep -cve '^#' -e '^$' -e '^setup ' "$list")
 count=0
@@ -38,6 +39,7 @@ while IFS= read -r line; do
     case $line in
         "" | "#"*) continue ;;
         setup\ *) eval "${line#setup }"; continue ;;
+        teardown\ *) teardowns+=("${line#teardown }"); continue ;;
     esac
     mode=${line%% *}
     read -r -a words <<< "${line#* }"
@@ -78,6 +80,8 @@ while IFS= read -r line; do
         printf '%3s/%-3s %-58s FAIL %5sms\n' "$count" "$total" "$text" "$(( $(now) - started ))"
     fi
 done < "$list"
+
+for line in ${teardowns[@]+"${teardowns[@]}"}; do eval "$line"; done
 
 echo
 if [[ ${#passes[@]} -gt 0 ]]; then

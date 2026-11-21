@@ -178,3 +178,29 @@ exact /usr/bin/file /etc
 shell rm -rf /tmp/rs && mkdir -p /tmp/rs && rsync -a /etc/hostname /usr/share/common-licenses/GPL-2 /tmp/rs/ && ls /tmp/rs
 shell rm -rf /tmp/rs2 && rsync -a --stats /usr/share/common-licenses /tmp/rs2 2>&1 | grep -E 'Number of (files|created|regular)'
 shell rm -rf /tmp/rs3 && mkdir /tmp/rs3 && rsync -a --delete -e true /usr/share/common-licenses/ /tmp/rs3/ && find /tmp/rs3 -type f | wc -l
+
+# --- nginx: a self-signed certificate from openssl, then a page over TLS and over plain HTTP
+setup mkdir -p rootfs/debian/tmp/ngx/www rootfs/debian/var/log/nginx rootfs/debian/var/lib/nginx/body && cp tests/guest/nginx.conf rootfs/debian/tmp/ngx/nginx.conf && printf 'hello from koinevm\n' > rootfs/debian/tmp/ngx/www/index.html
+exact /usr/sbin/nginx -v
+shell cd /tmp/ngx && rm -f body/* && openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=localhost 2>/dev/null && (nginx -c /tmp/ngx/nginx.conf &) && sleep 2 && curl -s http://127.0.0.1:8080/ && curl -sk https://127.0.0.1:8443/ && curl -sk https://127.0.0.1:8443/status && curl -sk -o /dev/null -w '%{http_code} %{size_download}\n' https://127.0.0.1:8443/index.html ; pkill nginx
+shell cd /tmp/ngx && (nginx -c /tmp/ngx/nginx.conf &) && sleep 2 && openssl s_client -connect 127.0.0.1:8443 < /dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -serial ; pkill nginx
+shell cd /tmp/ngx && (nginx -c /tmp/ngx/nginx.conf &) && sleep 2 && curl -sI http://127.0.0.1:8080/ | grep -v '^Date:' && curl -sk https://127.0.0.1:8443/ -o /dev/null -w '%{http_version} %{ssl_verify_result}\n' ; pkill nginx
+
+# --- redis: a server and a client over a loopback socket
+exact /usr/bin/redis-server --version
+exact /usr/bin/redis-cli --version
+shell redis-server --port 6399 --save '' > /tmp/redis-server.log 2>&1 & sleep 2; redis-cli -p 6399 ping; redis-cli -p 6399 set k hello; redis-cli -p 6399 get k; redis-cli -p 6399 incr n; redis-cli -p 6399 incr n; redis-cli -p 6399 dbsize; redis-cli -p 6399 shutdown nosave
+shell redis-server --port 6399 --save '' > /tmp/redis-server.log 2>&1 & sleep 2; redis-cli -p 6399 lpush q a b c > /dev/null; redis-cli -p 6399 lrange q 0 -1; redis-cli -p 6399 expire k 100 > /dev/null; redis-cli -p 6399 ttl k | cut -c1-1; redis-cli -p 6399 shutdown nosave
+shell redis-server --port 6399 --dir /tmp --dbfilename probe.rdb > /tmp/redis-server.log 2>&1 & sleep 2; redis-cli -p 6399 set bg one > /dev/null; redis-cli -p 6399 bgsave; sleep 2; redis-cli -p 6399 lastsave > /dev/null && echo saved; ls -l /tmp/probe.rdb | cut -d' ' -f5; redis-cli -p 6399 shutdown nosave
+
+# --- ssh, a client in the guest logging into an sshd in a container on the host
+# The guest's loopback is the host's, but a container's is its own, so both halves dial the host by
+# the address it has on the network, which is written where both can read it.
+setup tools/sshd-container.sh start && install -m 600 tests/guest/ssh_probe_key rootfs/debian/tmp/ssh_probe_key && (ipconfig getifaddr en0 || ipconfig getifaddr en1) > rootfs/debian/tmp/ssh-host
+shell ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 root@$(cat /tmp/ssh-host) 'echo logged in; id -u; uname -m'
+shell ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 root@$(cat /tmp/ssh-host) 'sha256sum /etc/hostname; hostname'
+shell ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 root@$(cat /tmp/ssh-host) 'for i in 1 2 3; do echo $i; done | wc -l; echo x | tr x y'
+shell ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 root@$(cat /tmp/ssh-host) 'cat > /tmp/from-client; wc -c < /tmp/from-client' <<< 'sent from the guest' 2>&1 | tail -2
+shell rm -f /tmp/scp-put && cp /tests/guest/ssh_probe_key.pub /tmp/scp-put && scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -P 22022 /tmp/scp-put root@$(cat /tmp/ssh-host):/tmp/scp-sent && ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 root@$(cat /tmp/ssh-host) 'sha256sum /tmp/scp-sent'
+loose shell ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/ssh_probe_key -p 22022 -tt root@$(cat /tmp/ssh-host) 'tty; stty size' 2>&1 | tail -3
+teardown tools/sshd-container.sh stop
