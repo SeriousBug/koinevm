@@ -6,7 +6,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-GUESTS=${GUESTS:-"hello call flags simd bits stack fp sha512"}
+GUESTS=${GUESTS:-"hello call flags simd bits stack fp sha512 tables"}
 OPTS=${OPTS:-"-O0 -O1 -O2 -O3 -Os"}
 MODES=${MODES:-"check trust"}
 
@@ -64,7 +64,7 @@ for opt in $OPTS; do
     done
 done
 
-for extra in dyn mem files net dns signals epoll faults sighandler poll smc console pty eventfd rusage nvim; do
+for extra in dyn mem files net dns signals epoll faults sighandler poll smc console pty eventfd rusage nvim tables; do
     extra_out=$(MODES="$MODES" bash "tests/$extra.sh")
     extra_code=$?
     [ -n "$extra_out" ] && echo "$extra_out"

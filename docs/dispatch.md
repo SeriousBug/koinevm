@@ -106,8 +106,12 @@ and the cost is the fallback: the lookup misses, the host translates the page th
 an entry, and the entry stays for the rest of the process. So an unnamed target costs one page
 translation the first time and nothing after it, not one per execution. Measured: `python3 -c
 'print(sum(range(100)))'` asks for 289 pages with the table trimmed and 286 with every block
-slotted, `git status` and a loop in bash the same either way. The trade is about how many distinct
-unnamed targets a program has, and the price of each is a page module compile.
+slotted, `git status` and a loop in bash the same either way. `tests/tables.sh` is the fixture for
+it: a sixteen-arm `switch` and a `goto *` through addresses the image keeps in data, where the first
+asks for sixteen pages while the guest runs, one per arm, and the second asks for none. The trade is
+about how many distinct unnamed targets a program has, and the price of each is a page module
+compile - of the whole page the target is on, since that is the unit the host caches a translation
+by, so several unnamed targets in one page are several translations of it.
 
 Three ways to answer that, none of them done:
 

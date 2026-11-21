@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OPT=${OPT:--O2}
-GUESTS=${GUESTS:-"hello call flags simd bits stack fp sha512"}
+GUESTS=${GUESTS:-"hello call flags simd bits stack fp sha512 tables"}
 
 # Scratch for the oracle build, kept inside the tree so nothing is written outside it.
 tmp=build/guest
@@ -37,6 +37,7 @@ for g in $GUESTS; do
         simd)  entry=_start; oracle_entry=simd_main; cflags=$CFLAGS_FP ;;
         fp)    entry=_start; oracle_entry=fp_main; cflags=$CFLAGS_FP ;;
         sha512) entry=_start; oracle_entry=sha512_main ;;
+        tables) entry=_start; oracle_entry=tables_main ;;
     esac
 
     echo "== guest: $g $OPT, static aarch64 linux ELF =="
