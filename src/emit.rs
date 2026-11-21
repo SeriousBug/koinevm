@@ -5709,6 +5709,18 @@ impl<'a> RegionEmitter<'a> {
                 self.f.ls(L_T1);
                 self.emit_load(L_T1, if sf { 3 } else { 2 }, 1, rt);
             }
+            Insn::VecLiteral { bytes, offset, rt } => {
+                let target = (addr as i64 + offset) as u64;
+                self.f.i64c(target as i64);
+                self.f.ls(L_T1);
+                let acc = match bytes {
+                    4 => Access::VLoad32,
+                    8 => Access::VLoad64,
+                    _ => Access::VLoad128,
+                };
+                self.load_access(L_T1, acc);
+                self.setv(rt);
+            }
             Insn::CacheOp => {}
             Insn::MsrSys { reg, rn } => match reg {
                 SysReg::Nzcv => {
@@ -6602,7 +6614,7 @@ impl<'a> RegionEmitter<'a> {
                         self.setv(rd);
                     }
                     // sadalp/uaddlp: the pairs of one lane width added into the next one up.
-                    (u, 0, 0b00010) | (u, 1, 0b00010) => {
+                    (u, 0..=1, 0b00010) => {
                         let op = if u {
                             self.lanes_op(size, [
                                 simd::I16X8_EXTADD_PAIRWISE_I8X16_U,

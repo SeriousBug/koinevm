@@ -213,6 +213,8 @@ pub enum Insn {
     LoadStore { size: u32, is_load: bool, opc: u32, mode: LsMode, offset: i64, rn: u32, rt: u32, rm: u32, option: u32, scaled: bool },
     LoadStorePair { is_load: bool, mode: PairMode, offset: i64, rn: u32, rt: u32, rt2: u32, width: u32, signed_word: bool },
     Literal { sf: bool, offset: i64, rt: u32 },
+    /// `ldr s`/`ldr d`/`ldr q` of a literal: 4, 8 or 16 bytes into a vector register, zero above.
+    VecLiteral { bytes: u32, offset: i64, rt: u32 },
     B { offset: i64 },
     Bl { offset: i64 },
     BCond { cond: u32, offset: i64 },
@@ -677,14 +679,19 @@ fn decode_loadstore(w: u32, sf: bool, rd: u32, rn: u32) -> Insn {
         0b011 => {
             let v = (w >> 26) & 1;
             let opc = (w >> 30) & 3;
-            // opc 2 is `prfm` of a literal address, the hint form again.
-            if v != 0 || opc > 2 {
-                return Insn::Undefined;
+            // opc 3 is `prfm` of a literal address, the hint form again, in both groups.
+            if opc == 3 {
+                return if v != 0 { Insn::Hint } else { Insn::Undefined };
+            }
+            let imm19 = (w >> 5) & 0x7ffff;
+            if v != 0 {
+                // The vector form loads 4, 8 or 16 bytes and zeroes the rest of the register, which
+                // is what a pool of constants read into a vector register looks like.
+                return Insn::VecLiteral { bytes: 4 << opc, offset: sx(imm19, 19) << 2, rt: rd };
             }
             if opc == 2 {
                 return Insn::Hint;
             }
-            let imm19 = (w >> 5) & 0x7ffff;
             Insn::Literal { sf: opc == 1, offset: sx(imm19, 19) << 2, rt: rd }
         }
         _ => Insn::Undefined,
