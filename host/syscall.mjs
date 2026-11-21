@@ -55,6 +55,8 @@ const EPOLLERR = 0x008;
 const EPOLLHUP = 0x010;
 const EPOLLONESHOT = 0x40000000;
 const EEXIST = 17;
+/// `_LINUX_CAPABILITY_VERSION_3`, the one a libc asks for and the one it understands the answer to.
+const CAP_VERSION_3 = 0x20080522;
 const CLONE_VM = 0x100;
 const CLONE_VFORK = 0x4000;
 const CLONE_THREAD = 0x10000;
@@ -859,10 +861,14 @@ export class Kernel {
       return [BigInt(bytes.length), 0];
     });
 
-    this.on(48, (k, dirfd, path, mode) => {
+    // Whether a name exists, which is what both forms come down to: the one user owns everything,
+    // and the flags the second form adds are ones a caller here does not need.
+    const access = (k, dirfd, path) => {
       const st = k.files.statFile(k.str(path), Number(dirfd));
       return [typeof st === "number" ? BigInt(st) : 0n, 0];
-    });
+    };
+    this.on(48, access);
+    this.on(439, access);
 
     this.on(61, (k, fd, buf, len) => {
       const got = k.files.getdents(Number(fd), Number(len));
@@ -2069,8 +2075,7 @@ export class Kernel {
     // The CPU a thread is on, which is the first one and stays the first one: glibc asks through
     // `rseq` when it can and through `getcpu` when it cannot, and a libc that is told there is no
     // `rseq` falls back on every one of its allocation paths.
-    this.on(168, (k, cpu, node) => {
-      if (cpu !== 0n && !k.put32(cpu, 0)) return k.fail(EFAULT);
+    this.on(168, (k, cpu, node) => {      if (cpu !== 0n && !k.put32(cpu, 0)) return k.fail(EFAULT);
       if (node !== 0n && !k.put32(node, 0)) return k.fail(EFAULT);
       return [0n, 0];
     });
@@ -2086,6 +2091,22 @@ export class Kernel {
       // ids stay zero and no sequence is ever restarted.
       if (!k.put(at, Buffer.alloc(32))) return k.fail(EFAULT);
       k.rseq = k.addr(at);
+      return [0n, 0];
+    });
+
+    // One user and it is root, so the capability sets are the whole of what a kernel defines. A
+    // header of an unknown version is answered with the version this kernel speaks, which is what
+    // the call is documented to do.
+    this.on(90, (k, header, data) => {
+      const version = k.u32(header);
+      if (version !== CAP_VERSION_3) {
+        k.put32(header, CAP_VERSION_3);
+        return k.fail(EINVAL);
+      }
+      if (data !== 0n) {
+        const all = Buffer.alloc(24, 0xff);
+        if (!k.put(data, all)) return k.fail(EFAULT);
+      }
       return [0n, 0];
     });
 
@@ -2251,6 +2272,10 @@ export class Kernel {
     ]);
     this.on(324, () => [0n, 0]); // membarrier: one thread, nothing to synchronise
     this.on(124, () => [0n, 0]); // sched_yield
+    // An advice about a file's cache, which belongs to the host's page cache and not to a guest's:
+    // what a caller does with the answer is nothing, and the alternative is a program that reads it
+    // as a failure to flush.
+    this.on(223, (k, fd) => (k.files.get(Number(fd)) ? [0n, 0] : k.fail(EBADF)));
   }
 }
 

@@ -1,0 +1,110 @@
+# Programs to run in the guest, probed against a Debian container that chroots the same rootfs.
+#
+#   tools/probe-suite.sh            every line
+#   tools/probe-suite.sh git        the lines whose text names git
+#
+# `exact` compares stdout and the exit status with the oracle, `loose` prints both for reading, and
+# `shell` runs the rest of the line through `/bin/sh -c` in both halves. Group by what the tool
+# exercises: a group that starts failing together names one gap.
+
+# --- the coreutils every script leans on
+exact /usr/bin/du -sh /usr/bin
+shell du -a /etc/ssl/certs | sort -k2 | sha256sum
+exact /usr/bin/cp --version
+loose /usr/bin/df -i
+loose /usr/bin/df -h
+# the container sees its own mounts, which a guest of a chroot does not
+loose /usr/bin/findmnt
+exact /usr/bin/stat -c %s /etc/hostname
+exact /usr/bin/stat -c %a:%U:%G/%n /etc/hostname
+exact /usr/bin/readlink -f /usr/bin/awk
+exact /usr/bin/realpath /usr/bin/../bin/sh
+exact /usr/bin/ls -l /etc/hostname /etc/passwd /bin/sh
+loose /usr/bin/ls -la /etc/alternatives
+loose /usr/bin/ls -li /etc/hostname
+loose /usr/bin/nproc
+exact /usr/bin/getconf PAGESIZE
+loose /usr/bin/uname -a
+exact /usr/bin/id
+shell printf '%s\n' a b c
+exact /usr/bin/seq 1 5
+exact /usr/bin/date -u -d @0
+shell expr 7 \* 6
+exact /usr/bin/tac /etc/hostname
+exact /usr/bin/sort -u /etc/passwd
+shell cut -d: -f1 /etc/passwd | sort | head -3
+shell tr a-z A-Z < /etc/hostname
+shell sort /etc/passwd | uniq -c | head -3
+exact /usr/bin/wc -l /etc/passwd
+exact /usr/bin/diff /etc/hostname /etc/hostname
+exact /usr/bin/cmp /etc/hostname /etc/hostname
+exact /usr/bin/basename /usr/bin/awk
+exact /usr/bin/dirname /usr/bin/awk
+shell ls /usr/bin | sort | sha256sum
+
+# --- text and data
+exact /usr/bin/grep -c . /etc/services
+exact /usr/bin/grep -r nosecret /etc/hostname
+shell sed -n 1,3p /etc/passwd
+shell awk 'BEGIN { print 6 * 7 }'
+shell awk -F: '$3 > 100 { print $1 }' /etc/passwd
+exact /usr/bin/sha256sum /etc/hostname
+exact /usr/bin/md5sum /etc/hostname
+exact /usr/bin/base64 /etc/hostname
+exact /usr/bin/xxd /etc/hostname
+exact /usr/bin/od -c /etc/hostname
+exact /usr/bin/comm /etc/passwd /etc/passwd
+exact /usr/bin/paste /etc/hostname /etc/hostname
+exact /usr/bin/fold -w 20 /etc/passwd
+exact /usr/bin/expand /etc/passwd
+exact /usr/bin/nl /etc/hostname
+exact /usr/bin/strings /bin/true
+exact /usr/bin/readelf -h /bin/true
+exact /usr/bin/objdump -f /bin/true
+# no vdso here, so one line fewer than a kernel's answer
+loose /bin/bash /usr/bin/ldd /bin/true
+shell find /etc/ssl/certs -type l | wc -l
+shell find /etc -name '*.conf' | sort | head -5
+shell xargs -n1 echo < /etc/hostname
+
+# --- compressors and archives
+shell gzip -9c /etc/services > /tmp/probe.gz && gunzip -c /tmp/probe.gz | sha256sum
+shell bzip2 -9c /etc/services > /tmp/probe.bz2 && bunzip2 -c /tmp/probe.bz2 | sha256sum
+shell tar -czf /tmp/probe.tgz /etc/hostname && tar -tzf /tmp/probe.tgz
+shell tar -cjf /tmp/probe.tbz /etc/hostname && tar -tjf /tmp/probe.tbz
+shell tar -cf - /etc/hostname | tar -xf - -C /tmp && sha256sum /tmp/etc/hostname
+shell cp -a /etc/ssl/certs /tmp/certs-probe && ls /tmp/certs-probe | wc -l
+shell cp -r /etc/alternatives /tmp/alt-probe && du -s /tmp/alt-probe
+
+# --- the interpreter, and what it links
+exact /usr/bin/python3 -c print(2**64)
+shell python3 -c 'import hashlib;print(hashlib.sha256(b"x").hexdigest())'
+shell python3 -c 'import json,base64;print(base64.b64encode(json.dumps({"a":1}).encode()).decode())'
+shell python3 -c 'import os;print(sorted(os.listdir("/etc/ssl"))[:4])'
+shell python3 -c 'import sys;print(sys.version_info[:2])'
+shell python3 -c 'import zlib;print(zlib.crc32(b"koinevm"))'
+shell python3 -c 'import bz2,lzma;print(len(bz2.compress(b"x"*1000)),len(lzma.compress(b"x"*1000)))'
+shell python3 -c 'import ssl,socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1] > 0)'
+shell python3 -c 'import sqlite3;c=sqlite3.connect(":memory:");c.execute("create table t(a)");c.execute("insert into t values(1)");print(c.execute("select 2*a from t").fetchone())'
+shell python3 -m json.tool /etc/hostname
+shell python3 -m compileall -q /usr/lib/python3.11/json && echo compiled
+exact /usr/bin/perl -e print 6*7
+shell perl -MDigest::SHA=sha256_hex -e 'print sha256_hex("x"),"\n"'
+
+# --- javascript
+shell node -e 'console.log(JSON.stringify({a:[1,2,3]}))'
+shell node -e 'const z=require("zlib");console.log(z.gzipSync("x").length)'
+shell node -e 'const c=require("crypto");console.log(c.createHash("sha3-256").update("x").digest("hex"))'
+shell node -e 'require("fs").writeFileSync("/tmp/n.txt","hi");console.log(require("fs").readFileSync("/tmp/n.txt","utf8"))'
+loose /usr/bin/node -e console.log(require('os').cpus().length)
+
+# --- compilers and build tools
+setup printf '#include <stdio.h>\n#include <stdint.h>\nint main(void){uint64_t h=1469598103934665603ull;for(const char*p="koinevm";*p;p++){h^=*p;h*=1099511628211ull;}printf("%%llx\\n",(unsigned long long)h);return 0;}\n' > rootfs/debian/tmp/probe-sha.c
+shell gcc -O2 -o /tmp/probe-hello /test.c && /tmp/probe-hello | head -2
+shell gcc -O2 -o /tmp/probe-sha /tmp/probe-sha.c && /tmp/probe-sha
+shell echo 'all: ; @echo made' > /tmp/probe.mk && make -f /tmp/probe.mk
+shell mkdir -p /tmp/probe-src && printf 'int f(void){return 42;}\n' > /tmp/probe-src/f.c && gcc -c -O2 /tmp/probe-src/f.c -o /tmp/probe-src/f.o && readelf -h /tmp/probe-src/f.o | head -3
+
+# --- the network
+loose /usr/bin/curl -sS https://example.com -o /dev/null -w %{http_code}
+exact /usr/bin/curl -sS file:///etc/hostname

@@ -61,18 +61,25 @@ if [[ ${KOINEVM_PROBE_ORACLE:-1} != 0 ]]; then
         --hostname koinevm -v "$PWD/$rootfs:/r" -w / "$image" sh -c '
             mount -t proc proc /r/proc 2> /dev/null || echo "probe: no /proc in the oracle" >&2
             mount --bind /dev /r/dev 2> /dev/null
+            mount --bind /etc/resolv.conf /r/etc/resolv.conf 2> /dev/null
             exec chroot /r /usr/bin/env -i '"$probenv"' "$0" "$@"' "$prog" "$@" \
         > "$work/oracle.out" 2> "$work/oracle.err"
     oracle_status=$?
     oracle_ms=$(( $(now) - start ))
 fi
 
+# A program whose output does not end in a newline would otherwise run into the line the probe
+# prints next, and the comparison would blame the ordering.
+for f in "$work/guest.out" "$work/oracle.out"; do
+    if [[ -s $f && -n $(tail -c1 "$f") ]]; then echo >> "$f"; fi
+done
+
 # A program that traps or a translation that fails leaves a message the comparison should not treat
 # as the program's own stderr.
 grep -E "^(unimplemented syscall|gap at |translate failed|koinevm: )" "$work/guest.err" \
     | sed -E 's/^gap at .*\(([0-9a-fx]+)\): (.*)$/gap (\1): \2/' > "$work/gaps"
 
-missing=$(grep "^unimplemented syscall" "$work/gaps" | sed 's/unimplemented syscall //' | paste -sd, -)
+missing=$(grep "^unimplemented syscall" "$work/gaps" | sed 's/unimplemented syscall //' | sort -u | paste -sd, -)
 gaps=$(grep -c "^gap (" "$work/gaps")
 
 printf '== %s %s\n' "$prog" "$*"
@@ -84,7 +91,7 @@ show_gaps() {
     if [[ $gaps -gt 0 ]]; then
         echo "  the words the translator refused, most seen first:"
         grep "^gap (" "$work/gaps" | sed -E 's/^gap \(([0-9a-fx]+)\).*/\1/' \
-            | sort | uniq -c | sort -rn | head -20 | sed 's/^/    /'
+            | sort | uniq -c | sort -rn | head -8 | sed 's/^/    /'
     fi
 }
 
@@ -94,6 +101,7 @@ if [[ $loose == 1 ]]; then
     sed 's/^/  /' "$work/guest.out" | head -40
     echo "--- oracle"
     sed 's/^/  /' "$work/oracle.out" | head -40
+    echo "PASS (loose: both answers above)"
     exit 0
 fi
 
@@ -114,9 +122,9 @@ if cmp -s "$work/guest.out" "$work/oracle.out" && [[ $guest_status == "$oracle_s
 fi
 
 echo "FAIL"
-show_gaps
 if [[ $guest_status != "$oracle_status" ]]; then
     echo "  exit: guest $guest_status, oracle $oracle_status"
 fi
-diff -u --label guest --label oracle "$work/guest.out" "$work/oracle.out" | head -60 | sed 's/^/  /'
+diff -u --label guest --label oracle "$work/guest.out" "$work/oracle.out" | head -40 | sed 's/^/  /'
+show_gaps
 exit 1
