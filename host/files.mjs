@@ -726,6 +726,10 @@ export class Files {
       const entry = {
         kind: "file",
         host,
+        /// The name the guest opened it by, which is what `/proc/self/fd` reports: a program that
+        /// resolves its own descriptor to find the directory it is writing in reads that link, and
+        /// the host's path there is a name its own filesystem does not have.
+        guest: this.guestPath(guestPath),
         desc: {
           pos: 0,
           append: (flags & O_APPEND) !== 0,
@@ -749,7 +753,6 @@ export class Files {
       if (st.isDirectory()) {
         if (entry.desc.writable) return -EISDIR;
         entry.kind = "dir";
-        entry.guest = this.guestPath(guestPath);
         entry.size = st.size;
         return this.add(entry);
       }
@@ -828,7 +831,7 @@ export class Files {
     if (entry.kind === "zero") return "/dev/zero";
     if (entry.kind === "full") return "/dev/full";
     if (entry.kind === "random") return "/dev/urandom";
-    if (entry.virtual) return entry.guest;
+    if (entry.virtual || entry.guest) return entry.guest ?? this.guestName(entry.host);
     if (entry.host) return this.guestName(entry.host);
     return `anon_inode:[${entry.kind}]`;
   }
@@ -1250,6 +1253,13 @@ export class Files {
     } catch (e) {
       return fromErrno(e, -ENOENT);
     }
+  }
+
+  /// The guest's name for an open descriptor, which is what a mapping made from it is called in
+  /// `/proc/self/maps`.
+  nameOf(fd) {
+    const entry = this.map.get(fd);
+    return entry ? this.fdName(entry) : null;
   }
 
   readlink(guestPath, dirfd = AT_FDCWD) {

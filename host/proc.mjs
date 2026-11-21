@@ -203,28 +203,77 @@ function guestPath(kernel, host) {
   return inside.startsWith("..") ? host : `/${inside}`;
 }
 
-function maps(kernel) {
+const perm = (bits) => `${bits & 1 ? "r" : "-"}${bits & 2 ? "w" : "-"}${bits & 4 ? "x" : "-"}p`;
+
+/// Every mapping a guest has, low address first: the images it runs, the arena it mapped, the heap
+/// and the stack. `/proc/self/maps` and `/proc/self/smaps` are the same list in two lengths.
+function mappings(kernel) {
   const space = kernel.space;
   const out = [];
-  const perm = (bits) => `${bits & 1 ? "r" : "-"}${bits & 2 ? "w" : "-"}${bits & 4 ? "x" : "-"}p`;
   for (const image of space.images) {
-    out.push(
-      `${image.lo.toString(16).padStart(8, "0")}-${image.hi.toString(16).padStart(8, "0")} ` +
-        `${perm(5)} 00000000 00:00 0 ${guestPath(kernel, image.host)}`,
-    );
+    out.push({ lo: image.lo, hi: image.hi, bits: 5, name: guestPath(kernel, image.host) });
+  }
+  for (const region of space.regions) {
+    out.push({ lo: region.lo, hi: region.hi, bits: region.prot, name: region.name ?? "" });
   }
   if (space.heapBase) {
-    out.push(
-      `${space.heapBase.toString(16).padStart(8, "0")}-${space.brk.toString(16).padStart(8, "0")} ` +
-        `rw-p 00000000 00:00 0 [heap]`,
-    );
+    out.push({ lo: space.heapBase, hi: space.brk, bits: 3, name: "[heap]" });
   }
-  {
-    const top = stackTop(space);
-    const floor = top - STACK_BYTES;
+  const top = stackTop(space);
+  out.push({ lo: top - STACK_BYTES, hi: top, bits: 3, name: "[stack]" });
+  return out.sort((a, b) => a.lo - b.lo);
+}
+
+function maps(kernel) {
+  const out = mappings(kernel).map(
+    (m) =>
+      `${m.lo.toString(16).padStart(8, "0")}-${m.hi.toString(16).padStart(8, "0")} ` +
+      `${perm(m.bits)} 00000000 00:00 0 ${m.name}`.trimEnd(),
+  );
+  return out.length ? `${out.join("\n")}\n` : "";
+}
+
+/// The same mappings with the counters `smaps` carries. What a page table here remembers is
+/// whether a page is mapped at all, not whether it is dirty or how many processes share it, so a
+/// mapping reports its own size as resident and, when it is writable and anonymous, as dirty.
+/// Everything else a reader looks for is zero.
+function smaps(kernel) {
+  const out = [];
+  for (const m of mappings(kernel)) {
+    const kb = Math.round((m.hi - m.lo) / 1024);
+    const anon = m.name === "" || m.name === "[heap]" || m.name === "[stack]";
+    const writable = (m.bits & 2) !== 0;
+    const dirty = anon && writable ? kb : 0;
+    // A writable anonymous page is one the guest wrote, and after a `fork` it is the copy the two
+    // processes share, which is the number `Shared_Dirty` names.
+    const shared = writable && anon ? kb : 0;
+    const privateDirty = dirty - shared > 0 ? dirty - shared : 0;
     out.push(
-      `${floor.toString(16).padStart(8, "0")}-${top.toString(16).padStart(8, "0")} ` +
-        `rw-p 00000000 00:00 0 [stack]`,
+      `${m.lo.toString(16).padStart(8, "0")}-${m.hi.toString(16).padStart(8, "0")} ` +
+        `${perm(m.bits)} 00000000 00:00 0 ${m.name}`.trimEnd(),
+      `Size:           ${String(kb).padStart(8)} kB`,
+      `KernelPageSize: ${String(kb ? 4 : 0).padStart(8)} kB`,
+      `MMUPageSize:    ${String(kb ? 4 : 0).padStart(8)} kB`,
+      `Rss:            ${String(kb).padStart(8)} kB`,
+      `Pss:            ${String(kb).padStart(8)} kB`,
+      `Shared_Clean:   ${String(0).padStart(8)} kB`,
+      `Shared_Dirty:   ${String(shared).padStart(8)} kB`,
+      `Private_Clean:  ${String(0).padStart(8)} kB`,
+      `Private_Dirty:  ${String(privateDirty).padStart(8)} kB`,
+      `Referenced:     ${String(kb).padStart(8)} kB`,
+      `Anonymous:      ${String(anon ? kb : 0).padStart(8)} kB`,
+      "LazyFree:              0 kB",
+      "AnonHugePages:         0 kB",
+      "ShmemPmdMapped:        0 kB",
+      "FilePmdMapped:         0 kB",
+      "Shared_Hugetlb:        0 kB",
+      "Private_Hugetlb:       0 kB",
+      "Swap:                  0 kB",
+      "SwapPss:               0 kB",
+      "Locked:                0 kB",
+      "THPeligible:           0",
+      `VmFlags: ${m.bits & 1 ? "rd " : ""}${m.bits & 2 ? "wr " : ""}${m.bits & 4 ? "ex " : ""}mr mw me ac`.trimEnd(),
+      "",
     );
   }
   return out.length ? `${out.join("\n")}\n` : "";
@@ -404,6 +453,7 @@ const FILES = {
     return list.length ? `${list.join("\0")}\0` : "";
   },
   "/maps": maps,
+  "/smaps": smaps,
 };
 
 const MACHINE = {

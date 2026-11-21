@@ -57,6 +57,9 @@ export class AddressSpace {
     // never has to cross into another memory.
     this.free = [{ lo: map.mmap_base, hi: map.pte_base }];
     for (let k = 1; k < this.chunks; k++) this.free.push({ lo: k * CHUNK, hi: (k + 1) * CHUNK });
+    /// The mappings a program has made, one entry per `mmap`, which is what `/proc/self/maps` lists:
+    /// the free list says what is not taken, and this says what is and with which protection.
+    this.regions = [];
     /// What a program may allocate over the whole run: the heap up to its limit, the first chunk's
     /// arena up to the page table, and every chunk above the first. It does not move as things are
     /// mapped, which is what a program sizing itself by the machine asks for.
@@ -320,7 +323,7 @@ export class AddressSpace {
   }
 
   /// mmap(2) with eager contents: a file-backed mapping reads its range in now rather than on fault.
-  mmap({ addr = 0, len, prot = PROT.READ | PROT.WRITE, flags = 0, contents = null }) {
+  mmap({ addr = 0, len, prot = PROT.READ | PROT.WRITE, flags = 0, contents = null, name = null }) {
     len = roundUp(len, PAGE);
     if (len <= 0) return -EINVAL;
     const at = this.reserve(len, addr, flags & MAP.FIXED);
@@ -328,12 +331,21 @@ export class AddressSpace {
     this.clear(at, len);
     if (contents) this.copyIn(at, contents.subarray(0, Math.min(contents.length, len)));
     this.setPtes(at, at + len, this.protBits(prot));
+    this.regions = this.regions.filter((r) => r.hi <= at || r.lo >= at + len);
+    this.regions.push({ lo: at, hi: at + len, prot, name });
     return at;
   }
 
   munmap(addr, len) {
     if (addr % PAGE !== 0) return -EINVAL;
     len = roundUp(len, PAGE);
+    this.regions = this.regions.flatMap((r) => {
+      if (r.hi <= addr || r.lo >= addr + len) return [r];
+      const out = [];
+      if (r.lo < addr) out.push({ ...r, hi: addr });
+      if (r.hi > addr + len) out.push({ ...r, lo: addr + len });
+      return out;
+    });
     this.forgetImages(addr, addr + len);
     this.forget(addr, addr + len);
     this.clearPtes(addr, addr + len);
@@ -391,6 +403,14 @@ export class AddressSpace {
   mprotect(addr, len, prot) {
     if (addr % PAGE !== 0) return -EINVAL;
     len = roundUp(len, PAGE);
+    this.regions = this.regions.flatMap((r) => {
+      if (r.hi <= addr || r.lo >= addr + len) return [r];
+      const out = [];
+      if (r.lo < addr) out.push({ ...r, hi: addr });
+      out.push({ ...r, lo: Math.max(r.lo, addr), hi: Math.min(r.hi, addr + len), prot });
+      if (r.hi > addr + len) out.push({ ...r, lo: addr + len });
+      return out;
+    });
     for (let p = pageOf(addr); p < pageOf(addr + len); p++) {
       if (!(this.ptes[p] & PTE.MAPPED)) return -ENOMEM;
     }
