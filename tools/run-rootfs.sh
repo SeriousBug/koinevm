@@ -6,6 +6,9 @@
 #
 # Translation is cached in target/tmp by the argument list and the build of the translator that
 # produced it, so a repeat run is only the run itself and a rebuild costs a translation.
+#
+# `KOINEVM_TRACK_SLOTS=1` translates with a table that records which entries the run dispatches to,
+# and `KOINEVM_CENSUS=1` prints that census when the run ends.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -44,7 +47,7 @@ digest() {
 # differ only in a character the sanitizer folds still get two modules.
 name=$(basename "$prog" | tr -c 'A-Za-z0-9_.-' '_')
 key=$name-$(printf '%s\0' "$prog" "$@" "$env" "$limit" | digest | cut -c1-32)
-key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}
+key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}${KOINEVM_TRACK_SLOTS:+_slots}
 wasm="target/tmp/rootfs_$key.wasm"
 mkdir -p target/tmp
 
@@ -61,6 +64,7 @@ fi
 if [[ ! -f $wasm || -n ${KOINEVM_RETRANSLATE:-} ]]; then
     if ! ./target/release/koinevm translate "$rootfs$prog" -o "$wasm" --rootfs="$rootfs" \
             "${args[@]}" --env="$env" ${KOINEVM_TRACE:+--trace} ${KOINEVM_TRACE_LOOPS:+--trace-loops} \
+            ${KOINEVM_TRACK_SLOTS:+--track-slots} \
             ${limit:+--mem-limit=$limit} \
             > "target/tmp/rootfs_$key.log" 2>&1; then
         echo "translate failed:" >&2

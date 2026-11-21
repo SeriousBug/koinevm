@@ -25,6 +25,14 @@ const TABLE_ARENA_END = 0x4000_0000;
 /// Bits of a dispatch word's payload the block index takes, and therefore the bits a region slot has
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
+/// Where a slot's category and used flag sit in its pad word: `SLOT_CATEGORY` in src/emit.rs.
+const SLOT_CATEGORY = 4;
+const SLOT_USED = 5;
+/// The two categories a page translated while the guest runs contributes: the address that asked for
+/// the page, and the rest of its blocks. The translator names all of them, and the module carries
+/// the names for the census to print.
+const CAT_PAGE_TARGET = 7;
+const CAT_PAGE_OTHER = 8;
 const SLOT_MAX = (1 << (32 - BLOCK_BITS)) - 1;
 
 /// The pages translated for one image generation, as modules: the same image at the same base
@@ -250,6 +258,9 @@ export class Mach {
       while (!empty(at + j * TABLE_SLOT + 8)) j = (j + 1) & mask;
       const to = at + j * TABLE_SLOT;
       view.setUint32(to, view.getUint32(from, true), true);
+      // The pad word travels with the entry: it says why the slot exists and whether it has been
+      // dispatched to, which a rebuild would otherwise forget.
+      view.setUint32(to + 4, view.getUint32(from + 4, true), true);
       view.setUint32(to + 8, lo, true);
       view.setUint32(to + 12, hi, true);
     }
@@ -269,13 +280,14 @@ export class Mach {
     return tag === BigInt(want) ? this.view.getUint32(addr, true) : 0;
   }
 
-  dispatch(pc, slot, block) {
+  dispatch(pc, slot, block, category) {
     // A translation fills the table to half when it is built, and three quarters is where the probes
     // it saves cost more than the copy that avoids them.
     if ((this.live + 1) * 4 > this.slots * 3) this.grow();
     const { addr, tag, want } = this.probe(pc);
     if (tag === BigInt(want)) return; // another page already claimed this address
     this.view.setUint32(addr, (((slot + 1) << BLOCK_BITS) | block) >>> 0, true);
+    this.view.setUint8(addr + SLOT_CATEGORY, category ?? CAT_PAGE_OTHER);
     this.view.setBigUint64(addr + 8, BigInt(want), true);
     this.live += 1;
     if (process.env.KOINEVM_DISPATCH_PC && pc === Number(process.env.KOINEVM_DISPATCH_PC)) {
@@ -290,6 +302,23 @@ export class Mach {
     this.view.setUint32(addr, 0, true);
     this.view.setBigUint64(addr + 8, 0n, true);
     this.live -= 1;
+  }
+
+  /// What the table holds, by why each slot exists and whether the dispatcher ever named it. A run
+  /// that was translated with `track_slots` leaves a mark in every slot it dispatched to, so this
+  /// says which entries earned their bytes and which never did.
+  census() {
+    const rows = new Map();
+    for (let i = 0; i < this.slots; i++) {
+      const at = this.base + i * TABLE_SLOT;
+      if (this.view.getUint32(at + 8, true) === 0 && this.view.getUint32(at + 12, true) === 0) continue;
+      const cat = this.view.getUint8(at + SLOT_CATEGORY);
+      const row = rows.get(cat) ?? { total: 0, used: 0 };
+      row.total += 1;
+      if (this.view.getUint8(at + SLOT_USED) !== 0) row.used += 1;
+      rows.set(cat, row);
+    }
+    return rows;
   }
 
   /// Whether the guest has written to the page at `at` since it was translated.
@@ -470,8 +499,11 @@ export class Mach {
 
     for (let i = 0; i < page.regions.length; i++) {
       const region = page.regions[i];
+      // The pc that asked for the page is the only entry here the image did not name, so it is the
+      // one a census will want to tell apart from the page's own entry points.
+      const entry = region.entry === pc ? CAT_PAGE_TARGET : CAT_PAGE_OTHER;
       for (let b = 0; b < region.blocks.length; b++) {
-        this.dispatch(region.blocks[b], base + i, b);
+        this.dispatch(region.blocks[b], base + i, b, b === 0 ? entry : CAT_PAGE_OTHER);
       }
     }
     T.push(performance.now());

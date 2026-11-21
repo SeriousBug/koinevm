@@ -77,6 +77,30 @@ probes have to be short. By that rule bun asks for 2^22 slots, 64 MiB of a 1.37 
 2^20, 16 MiB of 336 MB (267 MB of code and 68 MB of data, 80 bytes of wasm per guest instruction).
 Before entries were counted rather than blocks, those two were 2^24 and 2^21, 256 MiB and 32 MiB.
 
+## Reading the table back
+
+A slot's pad word says why the slot exists and, when the module was translated with `--track-slots`
+(`KOINEVM_TRACK_SLOTS=1` through `tools/run-rootfs.sh`), the dispatcher marks a slot the first time it
+names it. `KOINEVM_CENSUS=1` prints the table when the run ends, one row per reason, used over held:
+
+| python3, `sum(range(200000))` | used | held |
+|---|---:|---:|
+| elf entry | 2 | 2 |
+| unwind table | 476 | 4,189 |
+| call target | 1,044 | 3,374 |
+| `adrp`+`add` | 1 | 18 |
+| data word | 12 | 88 |
+| returned pc | 8,862 | 84,803 |
+| page target | 289 | 289 |
+| page other | 931 | 29,142 |
+
+Two things it says. Return addresses are 84,803 of those slots, one per call site and per jump across
+regions, and the run dispatches to 8,862 of them; entry points are a twelfth of the table and are used
+unevenly (`git status` reaches 58 of its 1,721 unwind-table starts and 664 of its 4,698 call
+targets, and `python3` 476 and 1,044). And the blocks a page translated at run time takes beside the
+address that asked for it are a fifth to a quarter of the table at 2-4% use: every page module slots
+all of its blocks, and the guest dispatches to the entry it wanted.
+
 ## Growing it
 
 The table doubles when it passes three quarters full (`host/pages.mjs`, `grow`). The rig is a

@@ -43,6 +43,33 @@ function state() {
   );
 }
 
+/// The dispatch table read back after the run: one row per reason a slot exists, with how many of
+/// them the dispatcher ever named. A module translated without --track-slots cannot answer the
+/// second column, and says so rather than reporting every slot as unused.
+function census(proc) {
+  const mach = proc.mach;
+  const tracked = proc.meta.track_slots === 1;
+  const rows = mach.census();
+  const names = proc.meta.slot_categories ?? [];
+  let total = 0;
+  let used = 0;
+  const lines = [];
+  for (const cat of [...rows.keys()].sort((a, b) => a - b)) {
+    const row = rows.get(cat);
+    total += row.total;
+    used += row.used;
+    lines.push(
+      `  ${(names[cat] ?? `category ${cat}`).padEnd(16)} ${String(row.used).padStart(9)}/${String(row.total).padStart(9)}`,
+    );
+  }
+  console.error(
+    `dispatch slots, used of held, ${mach.slots} slots at 0x${mach.base.toString(16)}` +
+      (tracked ? "" : " (module has no --track-slots, the first column is zero by construction)"),
+  );
+  for (const line of lines) console.error(line);
+  console.error(`  ${"all".padEnd(16)} ${String(used).padStart(9)}/${String(total).padStart(9)}`);
+}
+
 // The last `n` dispatched pcs, which a module translated with --trace keeps in a ring.
 function ring(n) {
   const view = new DataView(memory.buffer);
@@ -457,5 +484,8 @@ if (code === 4) {
 if (process.env.KOINEVM_TIME) {
   console.error(`guest run ${Number(elapsed - started) / 1e6} ms`);
 }
+// Which dispatch slots the run really used, by why each one exists: a translated module carries the
+// reason in the slot's pad word, and `--track-slots` leaves a mark in the ones the dispatcher named.
+if (process.env.KOINEVM_CENSUS) census(root);
 
 process.exit(code);

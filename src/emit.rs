@@ -115,7 +115,38 @@ pub const TABLE_BASE: u64 = 0x2000_0000;
 /// the twenty bits above the block index, and the tag is `pc >> 2` plus one, so it is never zero.
 /// The tag holds the whole 64-bit address: a pc above the first chunk is a different block from the
 /// one 4 GiB below it, and a key of 32 bits would make them one slot.
+///
+/// The pad word is not for the lookup. It holds why the slot exists (one of `CAT_*` at byte 0) and
+/// whether the dispatcher has ever named it (byte 1), which is what says whether the slot earned its
+/// bytes: a table read at the end of a run is a census of the pcs a program really dispatches to.
 pub const TABLE_SLOT: u64 = 16;
+/// Where in a slot the category and the used flag sit.
+pub const SLOT_CATEGORY: u64 = 4;
+pub const SLOT_USED: u64 = 5;
+
+/// Why a pc has a slot. The first six are the sources of an entry point, in the order `sites` trusts
+/// them, and `CAT_RETURNED` is a pc the emitted code hands to the dispatcher that nothing called an
+/// entry. The last two names are for what the host writes into the slots a page translated at run
+/// time takes: the address that asked for the page, and the rest of its blocks.
+pub const CAT_ELF: u8 = 0;
+pub const CAT_SYMBOL: u8 = 1;
+pub const CAT_UNWIND: u8 = 2;
+pub const CAT_CALL: u8 = 3;
+pub const CAT_ADRP: u8 = 4;
+pub const CAT_DATA: u8 = 5;
+pub const CAT_RETURNED: u8 = 6;
+/// The names the host prints a census under, which it reads from the module's metadata.
+pub const CAT_NAMES: [&str; 9] = [
+    "elf entry",
+    "function symbol",
+    "unwind table",
+    "call target",
+    "adrp+add",
+    "data word",
+    "returned pc",
+    "page target",
+    "page other",
+];
 /// How far a slot index is shifted to get its address, which the dispatcher does in a wasm shift.
 pub const TABLE_SLOT_SHIFT: u32 = 4;
 /// Bits of the payload the block index takes, below the region. A region is emitted in pieces of at
@@ -249,6 +280,9 @@ pub struct Config {
     /// Translate what decodes and trap at what does not, instead of refusing the whole image. This
     /// is how `scan` measures the gap, and how a run gets far enough to say what it is missing.
     pub allow_undefined: bool,
+    /// Have the dispatcher put a mark in a slot the first time it names it, so a table read at the
+    /// end of a run says which entries the run really used. One store per dispatch, off by default.
+    pub track_slots: bool,
 }
 
 struct Block {
@@ -394,6 +428,7 @@ fn build_dispatch_table(
     failed: &[bool],
     handed: &BTreeSet<u64>,
     entries: &BTreeSet<u64>,
+    category: &BTreeMap<u64, u8>,
 ) -> Result<(Vec<u8>, u32, u64), String> {
     // A region that only became a trap holds its first block and nothing else.
     let slot_of = |region: &Region, bad: bool, block_idx: usize| {
@@ -445,6 +480,10 @@ fn build_dispatch_table(
                 if tag == 0 {
                     let payload = (((region_idx as u32) + 1) << BLOCK_BITS) | block_idx as u32;
                     table[at..at + 4].copy_from_slice(&payload.to_le_bytes());
+                    // A slot that is not an entry point exists because code returns the pc.
+                    table[at + SLOT_CATEGORY as usize] = *category
+                        .get(&block.addr)
+                        .unwrap_or(&CAT_RETURNED);
                     table[at + 8..at + 16].copy_from_slice(&(key + 1).to_le_bytes());
                     live += 1;
                     break;
@@ -480,7 +519,7 @@ fn build_dispatch_table(
             loop {
                 let to = slot * TABLE_SLOT as usize;
                 if u64::from_le_bytes(narrow[to + 8..to + 16].try_into().unwrap()) == 0 {
-                    narrow[to..to + 4].copy_from_slice(&table[at..at + 4]);
+                    narrow[to..to + 8].copy_from_slice(&table[at..at + 8]);
                     narrow[to + 8..to + 16].copy_from_slice(&table[at + 8..at + 16]);
                     break;
                 }
@@ -568,6 +607,9 @@ pub struct Site {
     pub insns: BTreeMap<u64, Insn>,
     pub entries: BTreeSet<u64>,
     pub pointer_entries: BTreeSet<u64>,
+    /// Why each entry point is one, as a `CAT_*`, for the slot the table gives it: a slot's own word
+    /// says where its pc came from, so a finished run can be read back as a census.
+    pub category: BTreeMap<u64, u8>,
 }
 
 pub fn sites<'a>(images: &[&'a Elf]) -> Site {
@@ -589,11 +631,19 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
     // Entry points: the ELF entries, every function symbol in executable code, every direct call
     // target. A branch to an entry starts a new region instead of being folded into this one.
     let mut entries: BTreeSet<u64> = BTreeSet::new();
+    let mut category: BTreeMap<u64, u8> = BTreeMap::new();
+    // The first source to name an address is the one it is recorded under, so the order here is the
+    // order of trust: metadata, then the instruction stream, then the guesses.
+    let note = |a: u64, c: u8, category: &mut BTreeMap<u64, u8>| {
+        category.entry(a).or_insert(c);
+    };
     for image in images {
         entries.insert(image.entry);
+        note(image.entry, CAT_ELF, &mut category);
         for s in &image.symbols {
             if s.is_func && insns.contains_key(&s.value) {
                 entries.insert(s.value);
+                note(s.value, CAT_SYMBOL, &mut category);
             }
         }
     }
@@ -602,6 +652,7 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
             let t = (addr as i64 + *offset) as u64;
             if insns.contains_key(&t) {
                 entries.insert(t);
+                note(t, CAT_CALL, &mut category);
             }
         }
     }
@@ -611,6 +662,7 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
         for at in image.function_entries() {
             if insns.contains_key(&at) {
                 entries.insert(at);
+                note(at, CAT_UNWIND, &mut category);
             }
         }
     }
@@ -619,6 +671,9 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
     // Either can land on a number that is not code, so a region that fails to translate there
     // becomes a trap rather than failing the image.
     let mut pointer_entries = pointer_entries(&insns);
+    for &p in &pointer_entries {
+        note(p, CAT_ADRP, &mut category);
+    }
 
     // A function reached only through a pointer has no branch to discover it: the pointer is what
     // makes it an entry, so every code address an image stores in its writable data becomes one.
@@ -643,11 +698,12 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
                 let v = word.wrapping_add(image.bias);
                 if insns.contains_key(&v) {
                     pointer_entries.insert(v);
+                    note(v, CAT_DATA, &mut category);
                 }
             }
         }
     }
-    Site { insns, entries, pointer_entries }
+    Site { insns, entries, pointer_entries, category }
 }
 
 /// Instruction words and the addresses a region may start at, for a page of code that has no file
@@ -674,7 +730,7 @@ pub fn sites_of_code(at: u64, bytes: &[u8]) -> Site {
         }
     }
     let pointer_entries = pointer_entries(&insns);
-    Site { insns, entries, pointer_entries }
+    Site { insns, entries, pointer_entries, category: BTreeMap::new() }
 }
 
 /// Addresses that only a value reaches: built by `adrp` + `add`, inside the same instruction words.
@@ -1061,7 +1117,7 @@ pub fn translate(
     let entry = images.interp.map(|i| i.entry).unwrap_or(elf.entry);
 
     let loaded: Vec<&Elf> = images.all().collect();
-    let Site { insns, entries, pointer_entries } = sites(&loaded);
+    let Site { insns, entries, pointer_entries, category } = sites(&loaded);
 
     let mut regions: Vec<Region> = Vec::new();
     let mut region_index: HashMap<u64, usize> = HashMap::new();
@@ -1159,6 +1215,7 @@ pub fn translate(
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
         allow_undefined: cfg.allow_undefined,
+        track_slots: cfg.track_slots,
         mem_size,
         chunks: plan.chunks,
         pte_base: plan.pte_base,
@@ -1188,7 +1245,7 @@ pub fn translate(
     m.table_max = Some(TABLE_SLOTS_MAX);
     m.elems.push((0, region_func_ids.clone()));
     let (table_bytes, table_mask, table_live) =
-        build_dispatch_table(&regions, &failed, &handed, &stops)?;
+        build_dispatch_table(&regions, &failed, &handed, &stops, &category)?;
     *m.func_mut(run_id) = emit_run(&ids, &layout, ty_run);
     // The arena the lookup reads: where the table is and how wide, and then the table itself.
     let mut at: Vec<u8> = Vec::with_capacity(8);
@@ -1264,6 +1321,7 @@ struct Layout {
     bounds_check: bool,
     trace: bool,
     allow_undefined: bool,
+    track_slots: bool,
     mem_size: u64,
     /// How many 4 GiB memories the guest's address space is carved into: one means every access is
     /// inline, and more mean the ones above the first go through a helper.
@@ -2044,6 +2102,11 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.op(I64_EQ);
     f.op(IF);
     f.body.push(0x40);
+    if layout.track_slots {
+        f.lg(SLOTA);
+        f.i32c(1);
+        f.mem(I32_STORE8, 0, SLOT_USED);
+    }
     f.lg(SLOTA);
     f.mem(I32_LOAD, 2, 0); // payload
     f.ls(IDX);
@@ -7992,6 +8055,7 @@ pub fn translate_page(
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
         allow_undefined: cfg.allow_undefined,
+        track_slots: cfg.track_slots,
         mem_size: plan.mem_size,
         chunks: plan.chunks,
         pte_base: plan.pte_base,

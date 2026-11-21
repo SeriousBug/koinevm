@@ -198,7 +198,7 @@ fn place(
             "\"block_bits\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
             "\"stack_floor\":{},\"stack_top\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
-            "\"pages\":[{}],\"images\":[{}]}}\n"
+            "\"pages\":[{}],\"images\":[{}],\"track_slots\":{},\"slot_categories\":[{}]}}\n"
         ),
         res.entry,
         res.sp,
@@ -225,7 +225,13 @@ fn place(
             .map(|p| p.to_string())
             .collect::<Vec<_>>()
             .join(","),
-        images.join(",")
+        images.join(","),
+        if cfg.track_slots { 1 } else { 0 },
+        emit::CAT_NAMES
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     Ok(Placed { interp_entry: interp.as_ref().map(|i| i.entry), output: res, meta })
 }
@@ -299,6 +305,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut allow_undefined = false;
             let mut trace = false;
             let mut trace_loops = false;
+            let mut track_slots = false;
             let mut mem_pages = emit::DEFAULT_MEM_PAGES;
             let mut argv: Vec<Vec<u8>> = Vec::new();
             let mut envp: Vec<Vec<u8>> = Vec::new();
@@ -319,6 +326,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     i += 1;
                 } else if a == "--trace-loops" {
                     trace_loops = true;
+                } else if a == "--track-slots" {
+                    track_slots = true;
                     i += 1;
                 } else if a == "--allow-undefined" {
                     allow_undefined = true;
@@ -356,7 +365,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             let out_path = out.ok_or("missing -o <out.wasm>")?;
-            let cfg = emit::Config { bounds_check, trace, trace_loops, mem_pages, allow_undefined };
+            let cfg = emit::Config {
+                bounds_check,
+                trace,
+                trace_loops,
+                mem_pages,
+                allow_undefined,
+                track_slots,
+            };
             let started = std::time::Instant::now();
             let placed = place(path, &cfg, &argv, &envp, &rootfs, interp_path.as_deref(), interp_base)?;
             let elapsed = started.elapsed();
@@ -396,6 +412,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 trace_loops: false,
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
+                track_slots: false,
             };
             let mut rootfs: Option<String> = None;
             // Decoding an image's text costs more than translating one page of it, so the sites
@@ -420,6 +437,8 @@ fn run(args: &[String]) -> Result<(), String> {
                                 cfg.trace = v == "1";
                             } else if let Some(v) = a.strip_prefix("trace-loops=") {
                                 cfg.trace_loops = v == "1";
+                            } else if let Some(v) = a.strip_prefix("track-slots=") {
+                                cfg.track_slots = v == "1";
                             } else if let Some(v) = a.strip_prefix("mem-pages=") {
                                 cfg.mem_pages = v.parse().map_err(|_| format!("bad page count {v}"))?;
                             } else if let Some(v) = a.strip_prefix("rootfs=") {
@@ -628,6 +647,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 trace_loops: false,
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
+                track_slots: false,
             };
             let started = std::time::Instant::now();
             let res = emit::translate(
