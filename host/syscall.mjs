@@ -54,6 +54,7 @@ const EPOLLOUT = 0x004;
 const EPOLLERR = 0x008;
 const EPOLLHUP = 0x010;
 const EPOLLONESHOT = 0x40000000;
+const EPOLLET = 0x80000000;
 const EEXIST = 17;
 /// `_LINUX_CAPABILITY_VERSION_3`, the one a libc asks for and the one it understands the answer to.
 const CAP_VERSION_3 = 0x20080522;
@@ -216,9 +217,6 @@ export class Kernel {
     /// Called to deliver a signal to a process or a thread of the session, which is the host's job
     /// because the target may not be this process. Answers 0 or a negative errno.
     this.signal = options.signal ?? (() => -ESRCH);
-    /// One map per epoll descriptor: the descriptors it watches, what each asked for, and the value
-    /// it wants back with the event. The host's readiness is the same question `poll` asks.
-    this.epolls = new Map();
     /// The sockets of the session. A fork shares them, because a socket description is shared by
     /// every descriptor on it, the same way an open file is.
     this.net = options.net ?? new Net({ wake: this.wake });
@@ -449,9 +447,6 @@ export class Kernel {
       signals: new Map(this.signals),
       sigblock: this.sigblock,
       altstack: { ...this.altstack },
-      epolls: new Map(
-        [...this.epolls].map(([fd, interests]) => [fd, new Map([...interests].map(([f, i]) => [f, { ...i }]))]),
-      ),
     };
   }
 
@@ -467,7 +462,6 @@ export class Kernel {
     this.signals = state.signals;
     this.sigblock = state.sigblock;
     this.altstack = state.altstack;
-    this.epolls = state.epolls;
   }
 
   registerProcess() {
@@ -1120,16 +1114,21 @@ export class Kernel {
 
   // ---- epoll
 
-  /// Drop every trace of a descriptor, from the epolls it was watching and from the epolls it was.
+  /// Drop every trace of a descriptor, from the epolls it was watching.
   forgetFd(fd) {
-    this.epolls.delete(fd);
-    for (const interests of this.epolls.values()) interests.delete(fd);
+    for (const entry of this.files.map.values()) entry.interests?.delete(fd);
   }
 
   /// The registrations of an epoll that have something to report now, in the order they were added.
-  /// A one-shot registration goes quiet after it has been reported, which is its whole point.
+  /// A one-shot registration goes quiet after it has been reported, which is its whole point, and an
+  /// edge-triggered one is reported when it becomes ready rather than for as long as it is: a waker
+  /// nobody drains would otherwise keep a loop spinning. The edge is the readiness changing, so a
+  /// descriptor that stays ready and keeps being read from is not reported again until it next goes
+  /// quiet, which is the one place this differs from a kernel.
   epollReady(epfd, maxevents) {
-    const interests = this.epolls.get(epfd);
+    // The registrations belong to the epoll itself, not to the number: a dup of an epoll descriptor
+    // is the same epoll, and so is the copy a fork makes.
+    const interests = this.files.get(epfd)?.interests;
     if (!interests) return null; // not an epoll descriptor, which the callers answer EINVAL for
     const out = [];
     for (const [fd, interest] of interests) {
@@ -1146,10 +1145,27 @@ export class Kernel {
       // The two that are always reported, whatever the registration asked for.
       if (state.err) events |= EPOLLERR;
       if (state.hup) events |= EPOLLHUP;
-      if (events === 0) continue;
+      if (interest.events & EPOLLET) {
+        // An edge is what a kernel reports: something happened to the descriptor, not that it is
+        // ready. Readiness alone cannot tell two wakes apart, so the count is the description's own,
+        // and a poll that finds the descriptor quiet arms the next report.
+        const activity = entry.desc?.activity ?? 0;
+        if (events === 0) {
+          interest.sent = -1;
+          continue;
+        }
+        if (activity === interest.sent) continue;
+        interest.sent = activity;
+      } else if (events === 0) {
+        continue;
+      }
       out.push({ fd, events, data: interest.data });
       if (interest.events & EPOLLONESHOT) interest.live = false;
       if (out.length >= maxevents) break;
+    }
+    if (process.env.KOINEVM_TRACE_POLL && out.length) {
+      const kinds = out.map((e) => `${e.fd}:${this.files.get(e.fd)?.kind ?? "?"}@${e.events}`).join(" ");
+      console.error(`epoll ${epfd} ready ${kinds}`);
     }
     return out;
   }
@@ -1183,15 +1199,18 @@ export class Kernel {
 
   registerEpoll() {
     this.on(20, (k, flags) => {
-      const fd = k.files.add({ kind: "epoll", cloexec: (Number(flags) & 0x80000) !== 0 });
-      k.epolls.set(fd, new Map());
+      const fd = k.files.add({
+        kind: "epoll",
+        interests: new Map(),
+        cloexec: (Number(flags) & 0x80000) !== 0,
+      });
       return [BigInt(fd), 0];
     });
 
     this.on(21, (k, epfd, op, fd, event) => {
       const ep = Number(epfd);
       const target = Number(fd);
-      const interests = k.epolls.get(ep);
+      const interests = k.files.get(ep)?.interests;
       if (!interests) return k.fail(k.files.get(ep) ? EINVAL : EBADF);
       const how = Number(op);
       if (how === 2) {
@@ -1207,7 +1226,10 @@ export class Kernel {
       if (!k.files.get(target)) return k.fail(EBADF);
       const want = k.epollEvent(event);
       if (want === null) return k.fail(EFAULT);
-      interests.set(target, { events: want.events, data: want.data, live: true });
+      if (process.env.KOINEVM_TRACE_POLL) {
+        console.error(`epoll ${ep} add ${target} (${k.files.get(target)?.kind}) events ${want.events.toString(16)} data ${want.data}`);
+      }
+      interests.set(target, { events: want.events, data: want.data, live: true, sent: -1 });
       return [0n, 0];
     });
 
@@ -2102,11 +2124,15 @@ export class Kernel {
       // RLIMIT_NOFILE is what `sysconf(_SC_OPEN_MAX)` reads, and a program that closes every
       // descriptor below it walks the whole number: apt's `ExecFork` does that before each child.
       // Infinite would mean two billion iterations, so the file limit is what a Debian container
-      // reports. Everything else is unlimited, which one process can honour.
+      // reports. The stack is the reserve the translation made, and it is not unlimited: a program
+      // that is told it may grow the stack without end computes a stack base it does not have, and
+      // node writes past the top of it. Everything else is unlimited, which one process can honour.
       const [soft, hard] =
         Number(resource) === 7 // RLIMIT_NOFILE
           ? [20480n, 1048576n]
-          : [0xffffffffffffffffn, 0xffffffffffffffffn];
+          : Number(resource) === 3 // RLIMIT_STACK
+            ? [8388608n, 8388608n]
+            : [0xffffffffffffffffn, 0xffffffffffffffffn];
       if (oldLimit !== 0n && Number(oldLimit) !== 0) {
         k.put64(oldLimit, soft);
         k.put64(oldLimit + 8n, hard);

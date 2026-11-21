@@ -23,6 +23,7 @@ static inline long sc6(long nr, long a, long b, long c, long d, long e, long f) 
 #define EPOLLIN 0x001
 #define EPOLLOUT 0x004
 #define EPOLLHUP 0x010
+#define EPOLLET 0x80000000
 #define EPOLL_CTL_ADD 1
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
@@ -56,6 +57,7 @@ static long pipe2_(int *fds) { return sc6(59, (long)fds, 0, 0, 0, 0, 0); }
 static long write_(long fd, const void *buf, unsigned long n) { return sc6(64, fd, (long)buf, n, 0, 0, 0); }
 static long read_(long fd, void *buf, unsigned long n) { return sc6(63, fd, (long)buf, n, 0, 0, 0); }
 static long close_(long fd) { return sc6(57, fd, 0, 0, 0, 0, 0); }
+static long fcntl_(long fd, long cmd, long arg) { return sc6(25, fd, cmd, arg, 0, 0, 0); }
 static long socket_(long domain, long type, long protocol) { return sc6(198, domain, type, protocol, 0, 0, 0); }
 static long bind_(long fd, const void *addr, long len) { return sc6(200, fd, (long)addr, len, 0, 0, 0); }
 static long getsockname_(long fd, void *addr, int *len) { return sc6(204, fd, (long)addr, (long)len, 0, 0, 0); }
@@ -160,6 +162,40 @@ void run(unsigned long *sp) {
     check(epoll_ctl_(ep, 9, fds[1], &interest) == -EINVAL, "an operation that is not one is EINVAL");
 
     check(close_(fds[1]) == 0, "close the writing end");
+
+    // An edge-triggered watch reports the change, not the state: what a loop that never drains its
+    // waker would otherwise be told forever.
+    long edge = epoll_create1_(0);
+    check(pipe2_(fds) == 0, "a pipe for the edge-triggered watch");
+    interest.events = EPOLLIN | EPOLLET;
+    interest.data = 0xed;
+    check(epoll_ctl_(edge, EPOLL_CTL_ADD, fds[0], &interest) == 0, "watch the reading end as an edge");
+    check(epoll_pwait_(edge, events, 8, 0) == 0, "nothing is ready yet");
+    check(write_(fds[1], "e", 1) == 1, "write into it");
+    n = epoll_pwait_(edge, events, 8, 0);
+    check(n == 1 && events[0].data == 0xed, "the write is reported once");
+    check(epoll_pwait_(edge, events, 8, 0) == 0, "and not again while it stays ready");
+    check(write_(fds[1], "f", 1) == 1, "a second write");
+    n = epoll_pwait_(edge, events, 8, 0);
+    check(n == 1 && events[0].data == 0xed, "is an edge of its own");
+    check(read_(fds[0], &byte, 1) == 1 && byte == 'e', "drain one byte");
+    check(read_(fds[0], &byte, 1) == 1 && byte == 'f', "and the other");
+    check(epoll_pwait_(edge, events, 8, 0) == 0, "an emptied pipe has nothing to report");
+    check(write_(fds[1], "g", 1) == 1, "write again");
+    n = epoll_pwait_(edge, events, 8, 0);
+    check(n == 1, "the edge is reported again after the drain");
+
+    // A dup of an epoll descriptor is the same epoll: what one watches, the other reports, and a
+    // removal through either is a removal.
+    long dup = fcntl_(edge, 0, 0);
+    check(dup > 2 && dup != edge, "a dup of the epoll");
+    check(epoll_ctl_(dup, EPOLL_CTL_DEL, fds[0], 0) == 0, "removing through the dup");
+    check(epoll_pwait_(edge, events, 8, 0) == 0, "is a removal from the epoll itself");
+    check(epoll_ctl_(edge, EPOLL_CTL_DEL, fds[0], 0) == -ENOENT, "which the original confirms");
+    check(close_(dup) == 0, "close the dup");
+    check(close_(edge) == 0, "close the epoll it named");
+    check(close_(fds[0]) == 0 && close_(fds[1]) == 0, "close the pipe");
+
     check(close_(ep) == 0, "close the epoll");
 
     put(failures ? "epoll: FAILURES\n" : "epoll: all checks passed\n");

@@ -470,6 +470,22 @@ export class Session {
         `fault: ${proc.pid} ${fault.what} at 0x${fault.addr.toString(16)} from 0x${fault.at.toString(16)} (${where})`,
       );
     }
+    if (process.env.KOINEVM_TRACE_PROCESSES) {
+      const view = new DataView(proc.memory.buffer);
+      const sp = view.getBigUint64(0xf8, true);
+      const words = [];
+      for (let i = 0; i < 8; i++) {
+        try {
+          words.push(view.getBigUint64(Number(sp) + i * 8, true).toString(16));
+        } catch {
+          break;
+        }
+      }
+      console.error(
+        `  fault sp=0x${sp.toString(16)} entry=0x${view.getBigUint64(SHADOW_PC, true).toString(16)}` +
+          ` stack ${words.join(" ")}`,
+      );
+    }
     proc.fault = { signal: fault.signal, addr: fault.addr, at: fault.at };
     return this.exit(proc, 0, fault.signal);
   }

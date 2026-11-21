@@ -32,5 +32,25 @@ ok   a closed descriptor is not reported
 ok   a descriptor that is not an epoll is EINVAL
 ok   an operation that is not one is EINVAL
 ok   close the writing end
+ok   a pipe for the edge-triggered watch
+ok   watch the reading end as an edge
+ok   nothing is ready yet
+ok   write into it
+ok   the write is reported once
+ok   and not again while it stays ready
+ok   a second write
+ok   is an edge of its own
+ok   drain one byte
+ok   and the other
+ok   an emptied pipe has nothing to report
+ok   write again
+ok   the edge is reported again after the drain
+ok   a dup of the epoll
+ok   removing through the dup
+ok   is a removal from the epoll itself
+ok   which the original confirms
+ok   close the dup
+ok   close the epoll it named
+ok   close the pipe
 ok   close the epoll
 epoll: all checks passed

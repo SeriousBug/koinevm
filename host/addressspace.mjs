@@ -52,6 +52,8 @@ export class AddressSpace {
     this.brk = map.heap_base;
     this.arenaLo = map.mmap_base;
     this.arenaHi = map.stack_floor;
+    this.stackFloor = map.stack_floor;
+    this.stackTop = map.stack_top;
     // Everything from mmap_base to the page table is available for mmap, and every chunk above the
     // first is all of it: the stack and the page table live at the top of the first, so a mapping
     // never has to cross into another memory.

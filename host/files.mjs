@@ -894,6 +894,7 @@ export class Files {
     const entry = this.map.get(fd);
     if (!entry) return -EBADF;
     if (entry.kind === "dir") return -EISDIR;
+    if (entry.desc) entry.desc.activity = (entry.desc.activity ?? 0) + 1;
     if (entry.kind === "pty") {
       const pty = entry.desc;
       if (entry.end === "master") {
@@ -942,6 +943,7 @@ export class Files {
       if (len < 8) return -EINVAL;
       const desc = entry.desc;
       if (desc.value === 0n) return desc.nonblock ? -EAGAIN : WOULD_BLOCK;
+      if (process.env.KOINEVM_TRACE_POLL) console.error(`eventfd read -> ${desc.value}`);
       const out = Buffer.alloc(8);
       if (desc.semaphore) {
         out.writeBigUInt64LE(1n, 0);
@@ -1085,6 +1087,7 @@ export class Files {
   write(fd, data) {
     const entry = this.map.get(fd);
     if (!entry) return -EBADF;
+    if (entry.desc) entry.desc.activity = (entry.desc.activity ?? 0) + 1;
     if (entry.kind === "stdout" || entry.kind === "stderr" || entry.kind === "console") {
       (fd === 2 ? process.stderr : process.stdout).write(data);
       return data.length;
@@ -1109,6 +1112,7 @@ export class Files {
       // time ever reaches.
       if (add > 0xffffffffffffffffn - desc.value) return -EAGAIN;
       desc.value += add;
+      if (process.env.KOINEVM_TRACE_POLL) console.error(`eventfd write ${add} -> ${desc.value}`);
       return 8;
     }
     // A pty is one terminal: what the master is given is what the slave reads, and what the slave

@@ -72,7 +72,7 @@ function residentPages(space) {
 
 /// The top of the stack: the top of the first memory, which is where the translator put it.
 function stackTop(space) {
-  return space.memories[0].buffer.byteLength;
+  return space.stackTop;
 }
 
 function utimeTicks(usage) {
@@ -220,7 +220,7 @@ function mappings(kernel) {
     out.push({ lo: space.heapBase, hi: space.brk, bits: 3, name: "[heap]" });
   }
   const top = stackTop(space);
-  out.push({ lo: top - STACK_BYTES, hi: top, bits: 3, name: "[stack]" });
+  out.push({ lo: space.stackFloor ?? top - STACK_BYTES, hi: top, bits: 3, name: "[stack]" });
   return out.sort((a, b) => a.lo - b.lo);
 }
 

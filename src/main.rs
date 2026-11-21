@@ -197,7 +197,7 @@ fn place(
             "\"pte_base\":{},\"table_base\":{},\"table_mask\":{},\"table_at\":{},\"table_live\":{},",
             "\"block_bits\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
-            "\"stack_floor\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
+            "\"stack_floor\":{},\"stack_top\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
             "\"pages\":[{}],\"images\":[{}]}}\n"
         ),
         res.entry,
@@ -216,6 +216,7 @@ fn place(
         res.map.heap_limit,
         res.map.mmap_base,
         res.map.stack_floor,
+        res.map.stack_top,
         if cfg.bounds_check { 1 } else { 0 },
         if cfg.trace { 1 } else { 0 },
         if cfg.trace_loops { 1 } else { 0 },

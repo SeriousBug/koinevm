@@ -303,6 +303,10 @@ pub struct MapInfo {
     pub heap_limit: u64,
     pub mmap_base: u64,
     pub stack_floor: u64,
+    /// The first address above the writable stack, which the page table and `/proc/self/maps` both
+    /// name the same way: a program that reads the stack's end from the map and writes to the last
+    /// byte of it must not walk off the pages the translation marked.
+    pub stack_top: u64,
 }
 
 fn is_terminator(i: &Insn) -> bool {
@@ -1223,6 +1227,7 @@ pub fn translate(
             heap_limit: if images.interp.is_some() { INTERP_BASE } else { MMAP_BASE.min(TABLE_BASE) },
             mmap_base: MMAP_BASE,
             stack_floor,
+            stack_top,
         },
     })
 }
@@ -6632,6 +6637,27 @@ impl<'a> RegionEmitter<'a> {
                         };
                         let op = op.ok_or_else(|| format!("bad pairwise add at 0x{addr:x}"))?;
                         self.vec2(rn, rd, op);
+                    }
+                    // The 4s to 2d form has no pairwise widening in wasm: the two halves widen to
+                    // 64-bit lanes and the even lanes are added to the odd ones. A 64-bit form
+                    // leaves its second lane to the narrowing `setv` does, whatever the high half
+                    // of the source held.
+                    (u, _, 0b00010) => {
+                        let (lo, hi) = if u {
+                            (simd::I64X2_EXTEND_LOW_I32X4_U, simd::I64X2_EXTEND_HIGH_I32X4_U)
+                        } else {
+                            (simd::I64X2_EXTEND_LOW_I32X4_S, simd::I64X2_EXTEND_HIGH_I32X4_S)
+                        };
+                        self.getv(rn);
+                        self.f.simd(lo);
+                        self.f.ls(L_V0);
+                        self.getv(rn);
+                        self.f.simd(hi);
+                        self.f.ls(L_V1);
+                        self.shuffle(L_V0, L_V1, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
+                        self.shuffle(L_V0, L_V1, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]);
+                        self.f.simd(simd::I64X2_ADD);
+                        self.setv(rd);
                     }
                     (true, 0..=2, 0b10011) => {
                         // shll: widen one half of the source and shift it up by the width of the
