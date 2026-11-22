@@ -282,6 +282,10 @@ pub struct Config {
     pub mem_pages: u32,
     /// Write the register shadow on every dispatch, so a trap can report guest state.
     pub trace: bool,
+    /// The guest addresses the per-instruction trace covers, so a program too big to trace whole
+    /// can be traced where the question is. Both ends are inclusive of `from` and exclusive of `to`.
+    pub trace_from: u64,
+    pub trace_to: u64,
     /// Report every branch and return the guest takes, which is enough to find a loop that never
     /// ends without the cost of tracing every instruction. A loop needs a transfer backwards, and
     /// a transfer is a branch or a return, however the guest reached it.
@@ -1379,6 +1383,8 @@ pub fn translate(
     let layout = Layout {
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
+        trace_from: cfg.trace_from,
+        trace_to: cfg.trace_to,
         allow_undefined: cfg.allow_undefined,
         track_slots: cfg.track_slots,
         mem_size,
@@ -1486,6 +1492,8 @@ pub fn translate(
 struct Layout {
     bounds_check: bool,
     trace: bool,
+    trace_from: u64,
+    trace_to: u64,
     allow_undefined: bool,
     track_slots: bool,
     mem_size: u64,
@@ -3096,7 +3104,11 @@ impl<'a> RegionEmitter<'a> {
         for (addr, insn) in insns {
             next = addr + 4;
             if is_terminator(&insn) {
-                self.emit_trace(addr, self.layout.trace);
+                if self.layout.trace
+                    && (self.layout.trace_from..self.layout.trace_to).contains(&addr)
+                {
+                    self.emit_trace(addr, true);
+                }
                 let at = self.f.body.len();
                 let nested = self.bytes.exit + self.bytes.poll;
                 self.emit_term(addr, insn)?;
@@ -5582,7 +5594,7 @@ impl<'a> RegionEmitter<'a> {
     fn emit_insn(&mut self, addr: u64, insn: Insn) -> Result<(), String> {
         self.cur_pc = addr;
         self.narrow = narrows_to_low_half(&insn);
-        if self.layout.trace {
+        if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
         match insn {
@@ -8506,6 +8518,8 @@ pub fn translate_page(
     let layout = Layout {
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
+        trace_from: cfg.trace_from,
+        trace_to: cfg.trace_to,
         allow_undefined: cfg.allow_undefined,
         track_slots: cfg.track_slots,
         mem_size: plan.mem_size,

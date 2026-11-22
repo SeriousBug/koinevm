@@ -19,7 +19,8 @@ fn main() -> ExitCode {
 
 fn usage() -> String {
     "usage: koinevm translate <elf> -o <out.wasm> [--bounds=check|trust] [--mem-limit=<size>] [--trace]\n       \
-     [--argv=a,b | --arg=a --arg=b] [--env=k=v,...] [--rootfs=<dir>] [--interp=<elf>] [--interp-base=0xADDR]\n       \
+     [--trace-from=0xADDR] [--trace-to=0xADDR] [--argv=a,b | --arg=a --arg=b] [--env=k=v,...]\n       \
+     [--rootfs=<dir>] [--interp=<elf>] [--interp-base=0xADDR]\n       \
      koinevm page      (a request per line on stdin, a module back on stdout)\n       \
      koinevm gaps <elf> [--rootfs=<dir>] [--tsv]\n       \
      koinevm decode <hex word>...\n       \
@@ -304,6 +305,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut bounds_check = true;
             let mut allow_undefined = false;
             let mut trace = false;
+            let mut trace_from = 0u64;
+            let mut trace_to = u64::MAX;
             let mut trace_loops = false;
             let mut track_slots = false;
             let mut mem_pages = emit::DEFAULT_MEM_PAGES;
@@ -323,6 +326,14 @@ fn run(args: &[String]) -> Result<(), String> {
                     i += 1;
                 } else if a == "--trace" {
                     trace = true;
+                    i += 1;
+                } else if let Some(v) = a.strip_prefix("--trace-from=") {
+                    trace_from = u64::from_str_radix(v.trim_start_matches("0x"), 16)
+                        .map_err(|_| format!("bad address {v}"))?;
+                    i += 1;
+                } else if let Some(v) = a.strip_prefix("--trace-to=") {
+                    trace_to = u64::from_str_radix(v.trim_start_matches("0x"), 16)
+                        .map_err(|_| format!("bad address {v}"))?;
                     i += 1;
                 } else if a == "--trace-loops" {
                     trace_loops = true;
@@ -368,6 +379,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let cfg = emit::Config {
                 bounds_check,
                 trace,
+                trace_from,
+                trace_to,
                 trace_loops,
                 mem_pages,
                 allow_undefined,
@@ -409,6 +422,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut cfg = emit::Config {
                 bounds_check: true,
                 trace: false,
+                trace_from: 0,
+                trace_to: u64::MAX,
                 trace_loops: false,
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
@@ -650,6 +665,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let cfg = emit::Config {
                 bounds_check: true,
                 trace: false,
+                trace_from: 0,
+                trace_to: u64::MAX,
                 trace_loops: false,
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
