@@ -450,11 +450,32 @@ pub struct Func {
     pub locals: Vec<u8>,
     pub body: Vec<u8>,
     pub regs: Option<RegFile>,
+    /// Bytes spent naming the guest's register file, and bytes spent naming a scratch local: the
+    /// two ways one access can be spelled, so a run can say how much of the body is the file.
+    pub reg_bytes: usize,
+    pub scratch_bytes: usize,
+    /// Bytes spent on a module global that is not the guest's register file.
+    pub other_bytes: usize,
+    /// Every access to the register file in the order it was emitted: a read, a write, or a point
+    /// where the file becomes visible to something outside the region.
+    pub trail: Vec<(u8, u32)>,
+    /// Bytes spent on each scratch local, by index.
+    pub local_bytes: [usize; 32],
 }
 
 impl Func {
     pub fn new(ty: u32) -> Self {
-        Func { ty, locals: Vec::new(), body: Vec::new(), regs: None }
+        Func {
+            ty,
+            locals: Vec::new(),
+            body: Vec::new(),
+            regs: None,
+            reg_bytes: 0,
+            scratch_bytes: 0,
+            other_bytes: 0,
+            trail: Vec::new(),
+            local_bytes: [0; 32],
+        }
     }
 
     /// The index a guest register or a scratch local is read at, which a function with a register
@@ -500,18 +521,74 @@ impl Func {
     }
 
     pub fn lg(&mut self, i: u32) -> &mut Self {
+        let r = i;
         let (o, i) = self.slot(i, op::LOCAL_GET, op::GLOBAL_GET);
-        self.idx(o, i)
+        let at = self.body.len();
+        self.idx(o, i);
+        let n = self.body.len() - at;
+        if o == op::GLOBAL_GET {
+            self.reg_bytes += n;
+            self.trail.push((0, r));
+        } else {
+            self.scratch_bytes += n;
+            self.count_local(i, n);
+        }
+        self
     }
+
     pub fn gg(&mut self, i: u32) -> &mut Self {
-        self.idx(op::GLOBAL_GET, i)
+        let at = self.body.len();
+        self.idx(op::GLOBAL_GET, i);
+        self.count_global(i, at);
+        self
     }
     pub fn gs(&mut self, i: u32) -> &mut Self {
-        self.idx(op::GLOBAL_SET, i)
+        let at = self.body.len();
+        self.idx(op::GLOBAL_SET, i);
+        self.count_global(i, at);
+        self
     }
     pub fn ls(&mut self, i: u32) -> &mut Self {
+        let r = i;
         let (o, i) = self.slot(i, op::LOCAL_SET, op::GLOBAL_SET);
-        self.idx(o, i)
+        let at = self.body.len();
+        self.idx(o, i);
+        let n = self.body.len() - at;
+        if o == op::GLOBAL_SET {
+            self.reg_bytes += n;
+            self.trail.push((1, r));
+        } else {
+            self.scratch_bytes += n;
+            self.count_local(i, n);
+        }
+        self
+    }
+
+    /// `slot` answers a local as its own number, so it needs no adjustment here.
+    fn count_local(&mut self, i: u32, n: usize) {
+        if (i as usize) < self.local_bytes.len() {
+            self.local_bytes[i as usize] += n;
+        }
+    }
+    /// A global named directly rather than through `slot`: the register file when it names one of
+    /// the guest's registers, and the module's own bookkeeping otherwise.
+    fn count_global(&mut self, i: u32, at: usize) {
+        let n = self.body.len() - at;
+        match self.regs {
+            Some(r) if i < r.registers => {
+                self.reg_bytes += n;
+                let read = self.body[at] == op::GLOBAL_GET;
+                self.trail.push((if read { 0 } else { 1 }, i - r.first));
+            }
+            _ => self.other_bytes += n,
+        }
+    }
+
+    /// A point where the register file is visible to something the region does not control.
+    pub fn mark(&mut self) {
+        if self.regs.is_some() {
+            self.trail.push((2, 0));
+        }
     }
     pub fn lt(&mut self, i: u32) -> &mut Self {
         self.idx(op::LOCAL_TEE, i)

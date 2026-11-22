@@ -2667,7 +2667,7 @@ fn emit_regions(
     let mut failed = Vec::with_capacity(regions.len());
     let mut handed = BTreeSet::new();
     let mut exits = Exits::default();
-    let mut bytes = Bytes::default();
+    let mut bytes = Bytes { report: std::env::var_os("KOINEVM_BYTES").is_some(), ..Bytes::default() };
     for region in regions {
         let entry = region.blocks[0].addr;
         match region_body(region, layout, ids, unsupported, &mut bytes) {
@@ -2687,7 +2687,7 @@ fn emit_regions(
     if std::env::var_os("KOINEVM_EXITS").is_some() {
         exits.print(what);
     }
-    if std::env::var_os("KOINEVM_BYTES").is_some() {
+    if bytes.report {
         bytes.print(what);
     }
     (bodies, failed, handed)
@@ -2749,6 +2749,8 @@ impl Exits {
 /// prints them beside the module's sections, so the next thing to look at is a number.
 #[derive(Default)]
 struct Bytes {
+    /// Whether `KOINEVM_BYTES` asked for the report, read once rather than at every instruction.
+    report: bool,
     /// The stack guard, the FPCR refresh and the poll budget a region starts from.
     prologue: usize,
     /// The block structure the region dispatches its own jumps through: the loop, one `block` per
@@ -2762,6 +2764,20 @@ struct Bytes {
     exit: usize,
     poll: usize,
     trace: usize,
+    /// Bytes that name the guest's register file, one `global.get`/`global.set`.
+    reg: usize,
+    /// Bytes that name a scratch local instead.
+    scratch: usize,
+    other: usize,
+    /// Register file reads, writes, writes dead within their block, and writes nothing in the
+    /// region reads afterwards.
+    traffic: (u64, u64, u64, u64),
+    /// Bytes spent truncating to 32 bits and widening back, which a W-form instruction pays on
+    /// every value it names.
+    narrow: usize,
+    by_local: [usize; 32],
+    by_insn: HashMap<String, (usize, usize)>,
+    n_insns: u64,
 }
 
 impl Bytes {
@@ -2777,6 +2793,28 @@ impl Bytes {
             self.poll, pct(self.poll),
             self.prologue, pct(self.prologue),
             self.trace
+        );
+        eprintln!(
+            "  of those bytes: register file {} ({:.1}% of the body), scratch locals {} ({:.1}%), other globals {}",
+            self.reg, 100.0 * self.reg as f64 / total as f64,
+            self.scratch, 100.0 * self.scratch as f64 / total as f64,
+            self.other
+        );
+        eprintln!("  width fixups: {} bytes ({:.1}% of the body)", self.narrow, pct(self.narrow));
+        eprintln!("  {} guest instructions, {:.1} bytes each", self.n_insns, self.guest as f64 / self.n_insns.max(1) as f64);
+        let mut top: Vec<(usize, usize)> = self.by_local.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+        top.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        for (i, n) in top {
+            eprintln!("    local {i}: {n} bytes ({:.1}%)", pct(n));
+        }
+        let mut ins: Vec<(&String, &(usize, usize))> = self.by_insn.iter().collect();
+        ins.sort_by_key(|&(_, n)| std::cmp::Reverse(n.1));
+        for (k, (c, n)) in ins.iter().take(16) {
+            eprintln!("    {k}: {n} bytes ({:.1}%), {c} instructions, {:.1} each", pct(*n), *n as f64 / *c as f64);
+        }
+        let (r, w, db, dr) = self.traffic;
+        eprintln!(
+            "  register file access: {r} reads, {w} writes, {db} writes dead in their block, {dr} written with nothing after them in the region"
         );
     }
 }
@@ -2797,6 +2835,8 @@ struct RegionEmitter<'a> {
     /// Whether the instruction being emitted is a 64-bit vector form, whose destination keeps the
     /// upper half clear.
     narrow: bool,
+    /// Where each block's accesses sit in the trail.
+    spans: Vec<(usize, usize)>,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -2825,6 +2865,7 @@ impl<'a> RegionEmitter<'a> {
             open: 0,
             cur_pc: 0,
             narrow: false,
+            spans: Vec::new(),
         }
     }
 
@@ -2885,10 +2926,20 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.end();
         self.f.op(UNREACHABLE);
+        if self.bytes.report {
+            self.report_traffic();
+        }
+        self.bytes.reg += self.f.reg_bytes;
+        self.bytes.scratch += self.f.scratch_bytes;
+        self.bytes.other += self.f.other_bytes;
+        for (i, n) in self.f.local_bytes.iter().enumerate() {
+            self.bytes.by_local[i] += n;
+        }
         Ok((self.f, self.handed))
     }
 
     fn emit_block(&mut self, i: usize) -> Result<(), String> {
+        let span_at = self.f.trail.len();
         let insns = self.region.blocks[i].insns.clone();
         let mut next = self.region.blocks[i].addr;
         for (addr, insn) in insns {
@@ -2900,7 +2951,7 @@ impl<'a> RegionEmitter<'a> {
                 self.emit_term(addr, insn)?;
                 self.bytes.control += (self.f.body.len() - at).saturating_sub(self.bytes.exit + self.bytes.poll - nested);
                 if !falls_through(&insn) {
-                    return Ok(());
+                    return self.close_block(span_at);
                 }
                 break;
             }
@@ -2908,8 +2959,21 @@ impl<'a> RegionEmitter<'a> {
             // around it: with `allow_undefined` the rest of the block still translates, and the
             // gap is recorded at the address it was raised for.
             let at = self.f.body.len();
+            let name = if self.bytes.report {
+                let d = format!("{insn:?}");
+                Some(d.split([' ', '{', '(']).next().unwrap_or("?").to_string())
+            } else {
+                None
+            };
             let r = self.emit_insn(addr, insn);
-            self.bytes.guest += self.f.body.len() - at;
+            let n = self.f.body.len() - at;
+            self.bytes.guest += n;
+            if let Some(name) = name {
+                let e = self.bytes.by_insn.entry(name).or_default();
+                e.0 += 1;
+                e.1 += n;
+                self.bytes.n_insns += 1;
+            }
             match r {
                 Ok(()) => {}
                 Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
@@ -2921,7 +2985,62 @@ impl<'a> RegionEmitter<'a> {
         if !falls {
             self.emit_jump(next);
         }
+        self.close_block(span_at)
+    }
+
+    fn close_block(&mut self, at: usize) -> Result<(), String> {
+        self.spans.push((at, self.f.trail.len()));
         Ok(())
+    }
+
+    /// How much of the register file's traffic a cache could act on: the accesses themselves, the
+    /// writes overwritten inside their own block, and the writes nothing in the region reads again.
+    fn report_traffic(&mut self) {
+        let trail = &self.f.trail;
+        let mut reads = 0usize;
+        let mut writes = 0usize;
+        for &(k, _) in trail {
+            match k {
+                0 => reads += 1,
+                1 => writes += 1,
+                _ => {}
+            }
+        }
+        // A write is dead within its block when the block writes the same register again before
+        // reading it, and no exit or host call came between the two.
+        let mut dead_in_block = 0usize;
+        // The looser bound: no read of that register anywhere later in the region at all.
+        let mut dead_in_region = 0usize;
+        let mut pending: BTreeMap<u32, usize> = BTreeMap::new();
+        for (a, b) in &self.spans {
+            pending.clear();
+            for p in *a..*b {
+                match trail[p] {
+                    (0, r) => {
+                        pending.remove(&r);
+                    }
+                    (1, r) => {
+                        if pending.insert(r, p).is_some() {
+                            dead_in_block += 1;
+                        }
+                    }
+                    _ => pending.clear(),
+                }
+            }
+        }
+        for (p, &(k, r)) in trail.iter().enumerate() {
+            if k != 1 {
+                continue;
+            }
+            let read_later = trail[p + 1..].iter().any(|&(k, x)| k == 0 && x == r);
+            if !read_later {
+                dead_in_region += 1;
+            }
+        }
+        self.bytes.traffic.0 += reads as u64;
+        self.bytes.traffic.1 += writes as u64;
+        self.bytes.traffic.2 += dead_in_block as u64;
+        self.bytes.traffic.3 += dead_in_region as u64;
     }
 
     // ---- value plumbing
@@ -2951,7 +3070,9 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.lg(r);
         if !sf {
+            let at = self.f.body.len();
             self.f.wrap_i64();
+            self.bytes.narrow += self.f.body.len() - at;
         }
     }
 
@@ -2961,7 +3082,9 @@ impl<'a> RegionEmitter<'a> {
             return;
         }
         if !sf {
+            let at = self.f.body.len();
             self.f.extend_i32_u();
+            self.bytes.narrow += self.f.body.len() - at;
         }
         self.f.ls(r);
     }
@@ -2992,15 +3115,19 @@ impl<'a> RegionEmitter<'a> {
     /// Stack top is 32-bit; widen to a zero-extended 64-bit value.
     fn to_i64(&mut self, sf: bool) {
         if !sf {
+            let at = self.f.body.len();
             self.f.extend_i32_u();
+            self.bytes.narrow += self.f.body.len() - at;
         }
     }
 
     /// Stack top is 64-bit; truncate to the operation width.
     fn mask_w(&mut self, sf: bool) {
         if !sf {
+            let at = self.f.body.len();
             self.f.i64c(0xffff_ffff);
             self.f.op(I64_AND);
+            self.bytes.narrow += self.f.body.len() - at;
         }
     }
 
@@ -3027,6 +3154,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit_return_const(&mut self, target: u64) {
+        self.f.mark();
         self.handed.insert(target);
         let at = self.f.body.len();
         self.f.i64c(target as i64);
@@ -3035,6 +3163,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit_return_reg(&mut self, r: u32) {
+        self.f.mark();
         let at = self.f.body.len();
         if r == 31 {
             self.f.i64c(0);
@@ -3075,6 +3204,7 @@ impl<'a> RegionEmitter<'a> {
     fn poll(&mut self, target: u64) {
         // The run stops here and the host resumes at the target, which the dispatcher is then given.
         self.exits.poll += 1;
+        self.f.mark();
         self.handed.insert(target);
         let poll_at = self.f.body.len();
         self.f.lg(L_POLL);
@@ -3178,6 +3308,7 @@ impl<'a> RegionEmitter<'a> {
             Insn::Svc => {
                 // The host resumes the process at the instruction after the call.
                 self.exits.syscall += 1;
+                self.f.mark();
                 self.handed.insert(addr + 4);
                 // The host side reports which instruction called it, which is how a failing
                 // syscall is traced back to the guest code that asked for it.
