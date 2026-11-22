@@ -376,6 +376,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 mem_pages,
                 allow_undefined,
                 track_slots,
+                lazy: true,
             };
             let started = std::time::Instant::now();
             let placed = place(path, &cfg, &argv, &envp, &rootfs, interp_path.as_deref(), interp_base)?;
@@ -387,11 +388,18 @@ fn run(args: &[String]) -> Result<(), String> {
             f.write_all(placed.meta.as_bytes()).map_err(|e| e.to_string())?;
 
             let res = &placed.output;
-            println!(
-                "translated {} instructions of {} regions in {:?}: {} bytes wasm ({} bytes guest)",
-                res.stats.instructions, res.stats.regions, elapsed, res.stats.wasm_bytes,
-                res.stats.guest_bytes
-            );
+            if cfg.lazy {
+                println!(
+                    "bootstrap in {:?}: {} bytes wasm ({} bytes guest), every page translated while it runs",
+                    elapsed, res.stats.wasm_bytes, res.stats.guest_bytes
+                );
+            } else {
+                println!(
+                    "translated {} instructions of {} regions in {:?}: {} bytes wasm ({} bytes guest)",
+                    res.stats.instructions, res.stats.regions, elapsed, res.stats.wasm_bytes,
+                    res.stats.guest_bytes
+                );
+            }
             if let Some(entry) = placed.interp_entry {
                 println!("  interpreter at 0x{:x}, entry 0x{entry:x}", placed.output.interp_base);
             }
@@ -419,6 +427,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
                 track_slots: false,
+                lazy: false,
             };
             let mut rootfs: Option<String> = None;
             // Decoding an image's text costs more than translating one page of it, so the sites
@@ -674,6 +683,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
                 track_slots: false,
+                // `gaps` is the one whole-image pass there is: a refusal is what the emitter says
+                // about a word, so the image has to go through it. Nothing runs the result.
+                lazy: false,
             };
             let started = std::time::Instant::now();
             let res = emit::translate(

@@ -299,6 +299,11 @@ pub struct Config {
     /// Have the dispatcher put a mark in a slot the first time it names it, so a table read at the
     /// end of a run says which entries the run really used. One store per dispatch, off by default.
     pub track_slots: bool,
+    /// Emit the image's data and the machinery a run needs, and none of its code: every page is
+    /// translated while the guest runs, the entry page first. What the module carries is the address
+    /// space, the stack, the dispatch table and the dispatcher, so what a run costs follows what it
+    /// executes rather than what the file holds.
+    pub lazy: bool,
 }
 
 struct Block {
@@ -1296,36 +1301,43 @@ pub fn translate(
     let entry = images.interp.map(|i| i.entry).unwrap_or(elf.entry);
 
     let loaded: Vec<&Elf> = images.all().collect();
-    let Site { insns, entries, pointer_entries, category } = sites(&loaded);
 
     let mut regions: Vec<Region> = Vec::new();
     let mut region_index: HashMap<u64, usize> = HashMap::new();
-    let mut queue: VecDeque<u64> = VecDeque::new();
-    for &e in entries.iter().chain(pointer_entries.iter()) {
-        queue.push_back(e);
-    }
-    let stops: BTreeSet<u64> = entries.union(&pointer_entries).copied().collect();
-    let mut claimed: BTreeSet<u64> = BTreeSet::new();
-    while let Some(start) = queue.pop_front() {
-        if region_index.contains_key(&start) {
-            continue;
+    // A lazy module emits no code, so it never needs the image decoded: decoding it here is the
+    // cost the module exists to avoid, and the page requests pay it a page at a time instead.
+    let mut stops: BTreeSet<u64> = BTreeSet::new();
+    let mut category: BTreeMap<u64, u8> = BTreeMap::new();
+    if !cfg.lazy {
+        let Site { insns, entries, pointer_entries, category: cat } = sites(&loaded);
+        category = cat;
+        let mut queue: VecDeque<u64> = VecDeque::new();
+        for &e in entries.iter().chain(pointer_entries.iter()) {
+            queue.push_back(e);
         }
-        let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed);
-        if region.blocks.is_empty() {
-            continue;
+        stops = entries.union(&pointer_entries).copied().collect();
+        let mut claimed: BTreeSet<u64> = BTreeSet::new();
+        while let Some(start) = queue.pop_front() {
+            if region_index.contains_key(&start) {
+                continue;
+            }
+            let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed);
+            if region.blocks.is_empty() {
+                continue;
+            }
+            for chunk in split_region(region) {
+                claimed.extend(chunk.blocks.iter().map(|b| b.addr));
+                region_index.insert(chunk.blocks[0].addr, regions.len());
+                regions.push(chunk);
+            }
         }
-        for chunk in split_region(region) {
-            claimed.extend(chunk.blocks.iter().map(|b| b.addr));
-            region_index.insert(chunk.blocks[0].addr, regions.len());
-            regions.push(chunk);
+        if !region_index.contains_key(&entry) {
+            return Err(format!("entry point 0x{entry:x} did not decode"));
         }
-    }
-    if !region_index.contains_key(&entry) {
-        return Err(format!("entry point 0x{entry:x} did not decode"));
-    }
 
-    if regions.len() > TABLE_SLOTS_MAX as usize {
-        return Err(format!("{} regions exceeds the dispatch table encoding", regions.len()));
+        if regions.len() > TABLE_SLOTS_MAX as usize {
+            return Err(format!("{} regions exceeds the dispatch table encoding", regions.len()));
+        }
     }
 
     let stack_top = plan.stack_top;
@@ -1413,8 +1425,11 @@ pub fn translate(
     }
     let mut instructions = 0usize;
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed) =
-        emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "module");
+    let (bodies, failed, handed) = if cfg.lazy {
+        (Vec::new(), Vec::new(), BTreeSet::new())
+    } else {
+        emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "module")
+    };
     let mut region_func_ids = Vec::new();
     for (region, body) in regions.iter().zip(bodies) {
         instructions += region.blocks.iter().map(|b| b.insns.len()).sum::<usize>();
@@ -1423,9 +1438,13 @@ pub fn translate(
         region_func_ids.push(id);
     }
     let run_id = m.add_func(ty_run);
-    m.table_min = region_func_ids.len() as u32;
+    // A module exports the table it runs from, so there is always one, even when it holds no code
+    // yet and the host grows it on the first miss.
+    m.table_min = (region_func_ids.len() as u32).max(1);
     m.table_max = Some(TABLE_SLOTS_MAX);
-    m.elems.push((0, region_func_ids.clone()));
+    if !region_func_ids.is_empty() {
+        m.elems.push((0, region_func_ids.clone()));
+    }
     let (table_bytes, table_mask, table_live) =
         build_dispatch_table(&regions, &failed, &handed, &stops, &category)?;
     *m.func_mut(run_id) = emit_run(&ids, &layout, ty_run);
