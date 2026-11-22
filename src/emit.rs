@@ -1027,6 +1027,69 @@ fn emit_chunk_access(
     id
 }
 
+/// One access to a guest page, as a function of its own: the bound, the page's bits, then the
+/// access. A caller names an address the machine already checked, which is why the parameters are
+/// the address and, for a store, the value, and nothing else.
+fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan) -> u32 {
+    let id = m.add_func(ty);
+    let f = m.func_mut(id);
+    let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
+    let emit_trap = |f: &mut Func, kind: i32| {
+        f.i32c(kind);
+        f.lg(0);
+        // The pc a fault reports is the region's: the helper is shared by every site that names
+        // it, so there is no one instruction to report.
+        f.i32c(0);
+        f.call(1);
+        f.op(UNREACHABLE);
+    };
+
+    f.lg(0);
+    f.i64c((plan.mem_size - shape.width) as i64);
+    f.op(I64_GT_U);
+    f.op(IF);
+    f.body.push(0x40);
+    emit_trap(f, trap::RANGE);
+    f.end();
+
+    // The page of the first byte, and of the last one when the access does not stay inside a page.
+    let offsets: &[u64] = if shape.width > 1 { &[0, shape.width - 1] } else { &[0] };
+    let mut first = true;
+    for &off in offsets {
+        f.lg(0);
+        if off != 0 {
+            f.i64c(off as i64);
+            f.op(I64_ADD);
+        }
+        f.wrap_i64();
+        f.i32c(12);
+        f.op(I32_SHR_U);
+        f.i32c(plan.pte_base as i32);
+        f.op(I32_ADD);
+        f.mem(I32_LOAD8_U, 0, 0);
+        if !first {
+            f.op(I32_AND);
+        }
+        first = false;
+    }
+    f.i32c(need);
+    f.op(I32_AND);
+    f.i32c(need);
+    f.op(I32_NE);
+    f.op(IF);
+    f.body.push(0x40);
+    emit_trap(f, if shape.store { trap::WRITE } else { trap::READ });
+    f.end();
+
+    f.lg(0);
+    f.wrap_i64();
+    if shape.store {
+        f.lg(1);
+    }
+    f.mem_at(0, shape.op as u8, shape.align, 0);
+    id
+}
+
 fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> Prelude {
     // A region takes the block to start at and hands back the next pc. A page module imports the
     // image's register file rather than defining one, since the two instances have to name the
@@ -1103,6 +1166,21 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
             chunks[acc.index()] = emit_chunk_access(m, ty, &shape, plan, into_scratch, out_of_scratch);
         }
     }
+    let mut access = [0u32; N_ACCESS];
+    if plan.chunks == 1 && !import_helpers {
+        for acc in ACCESS_SHAPES {
+            let shape = acc.shape();
+            if shape.vector {
+                continue;
+            }
+            let ty = if shape.store {
+                m.ty(vec![I64, shape.value], vec![])
+            } else {
+                m.ty(vec![I64], vec![shape.value])
+            };
+            access[acc.index()] = emit_access_fn(m, ty, &shape, plan);
+        }
+    }
     let ids = Ids {
         syscall: 0,
         trap: 1,
@@ -1118,6 +1196,7 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         poll_counter,
         ty_region,
         chunks,
+        access,
     };
     Prelude { ids, ty_region }
 }
@@ -1373,6 +1452,10 @@ struct Ids {
     ty_region: u32,
     /// One function per access shape, for the addresses past the first memory.
     chunks: [u32; N_ACCESS],
+    /// One function per scalar access shape, doing the bounds and page tests and the access. Zero
+    /// where a region carries the sequence itself: an address space of more than one memory, a
+    /// page translated at run time, and the vector forms.
+    access: [u32; N_ACCESS],
 }
 
 /// Every access a guest makes, as the shape the helper for it is emitted from: wasm names the
@@ -5267,8 +5350,23 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
+    /// The function that carries this access, when the module has one.
+    fn access_fn(&self, acc: Access) -> Option<u32> {
+        let id = *self.ids.access.get(acc.index())?;
+        if id == 0 {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
     fn load_access(&mut self, addr: u32, acc: Access) {
         let shape = acc.shape();
+        if let Some(id) = self.access_fn(acc) {
+            self.f.lg(addr);
+            self.f.call(id);
+            return;
+        }
         if self.layout.chunks == 1 {
             self.check_access(addr, shape.width, false);
             self.f.lg(addr);
@@ -5290,6 +5388,12 @@ impl<'a> RegionEmitter<'a> {
 
     fn store_access(&mut self, addr: u32, acc: Access, value: StoreValue) {
         let shape = acc.shape();
+        if let Some(id) = self.access_fn(acc) {
+            self.f.lg(addr);
+            self.push_value(value);
+            self.f.call(id);
+            return;
+        }
         if self.layout.chunks == 1 {
             self.check_access(addr, shape.width, true);
             self.f.lg(addr);
