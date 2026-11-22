@@ -6,7 +6,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-GUESTS=${GUESTS:-"hello call flags simd sat bits stack fp sha512 tables"}
+GUESTS=${GUESTS:-"hello call flags simd sat adalp bits stack fp sha512 tables"}
 OPTS=${OPTS:-"-O0 -O1 -O2 -O3 -Os"}
 MODES=${MODES:-"check trust"}
 

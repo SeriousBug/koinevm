@@ -2586,6 +2586,22 @@ fn rev_group_mask(group: u32) -> [u8; 16] {
 // The wasm shuffle takes a byte index per result byte: 0..15 selects from the first operand, 16..31
 // from the second. These build the index patterns a NEON operation needs, at translate time.
 
+/// The even lanes of one operand packed into its low half, and the odd ones the same way: what a
+/// pairwise sum adds up, one lane per pair.
+fn pair_masks_low(size: u32) -> ([u8; 16], [u8; 16]) {
+    let lane = 1usize << size;
+    let pairs = 8 / lane;
+    let mut even = [0u8; 16];
+    let mut odd = [0u8; 16];
+    for i in 0..pairs {
+        for b in 0..lane {
+            even[i * lane + b] = ((2 * i) * lane + b) as u8;
+            odd[i * lane + b] = ((2 * i + 1) * lane + b) as u8;
+        }
+    }
+    (even, odd)
+}
+
 /// Even lanes of both operands, then odd lanes of both: the layout of a pairwise operation.
 fn pair_masks(size: u32) -> ([u8; 16], [u8; 16]) {
     let lane = 1u32 << size;
@@ -7313,6 +7329,33 @@ impl<'a> RegionEmitter<'a> {
                         self.shuffle(L_V0, L_V1, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]);
                         self.shuffle(L_V0, L_V1, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]);
                         self.f.simd(simd::I64X2_ADD);
+                        self.setv(rd);
+                    }
+                    // sadalp/uadalp: the pairwise sums of the source's lanes, widened, added to
+                    // the ones the destination holds. Gathering the even lanes into the low half
+                    // and the odd ones the same way puts the two members of every pair in one
+                    // lane each, and the sum of them is the pair's.
+                    (u, 0..=2, 0b00110) => {
+                        let (widen, add) = match (size, u) {
+                            (0, false) => (simd::I16X8_EXTEND_LOW_I8X16_S, simd::I16X8_ADD),
+                            (0, true) => (simd::I16X8_EXTEND_LOW_I8X16_U, simd::I16X8_ADD),
+                            (1, false) => (simd::I32X4_EXTEND_LOW_I16X8_S, simd::I32X4_ADD),
+                            (1, true) => (simd::I32X4_EXTEND_LOW_I16X8_U, simd::I32X4_ADD),
+                            (_, false) => (simd::I64X2_EXTEND_LOW_I32X4_S, simd::I64X2_ADD),
+                            (_, true) => (simd::I64X2_EXTEND_LOW_I32X4_U, simd::I64X2_ADD),
+                        };
+                        let (even, odd) = pair_masks_low(size);
+                        self.shuffle(NVEC0 + rn, NVEC0 + rn, even);
+                        self.f.simd(widen);
+                        self.f.ls(L_V0);
+                        self.shuffle(NVEC0 + rn, NVEC0 + rn, odd);
+                        self.f.simd(widen);
+                        self.f.ls(L_V1);
+                        self.f.lg(L_V0);
+                        self.f.lg(L_V1);
+                        self.f.simd(add);
+                        self.getv(rd);
+                        self.f.simd(add);
                         self.setv(rd);
                     }
                     (true, 0..=2, 0b10011) => {
