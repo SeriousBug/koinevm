@@ -386,10 +386,12 @@ fn narrows_to_low_half(i: &Insn) -> bool {
         // reads rather than how much it writes, and the narrowing and widening float conversions
         // write all of the destination whichever half they take.
         Insn::VecTwoMisc { q, op, .. } => !q && !matches!(op, 0b10011 | 0b10110 | 0b10111),
-        // The long multiplies write the whole destination even with the q bit clear, and so do
-        // sshll and ushll: q picks which half of the sources widen, not how much is written.
+        // The long and wide add and subtract forms widen into the whole destination, and so do the
+        // long multiplies: q picks which half of a source they read, not how much is written. Only
+        // the narrowing ones, addhn and its siblings, write the low half when q is clear.
         Insn::VecThreeDiff { q, op, .. } => {
-            !q && !matches!(op, 0b00010 | 0b00110) && op & 0b10011 != 0b10000
+            !q && !matches!(op, 0b00000 | 0b00010 | 0b00100 | 0b00110)
+                && op & 0b10011 != 0b10000
         }
         Insn::VecShiftImm { q, op, .. } => !q && op != 0b10100,
         // The widening by-element forms write the whole destination too, whichever half of the
@@ -7300,35 +7302,41 @@ impl<'a> RegionEmitter<'a> {
                 }
             }
             Insn::VecThreeDiff { q, u, size, op, rn, rm, rd } => {
-                // saddw/uaddw and ssubw/usubw: a half of the source widens into lanes as wide as
-                // the destination's and is added to it. Opcode bit 2 subtracts, and the q bit takes
-                // the high half of the source.
-                if op == 0b00010 || op == 0b00110 {
-                    let (ext, acc) = match (size, q, u, op == 0b00110) {
-                        (1, false, false, false) => (simd::I32X4_EXTEND_LOW_I16X8_S, simd::I32X4_ADD),
-                        (1, true, false, false) => (simd::I32X4_EXTEND_HIGH_I16X8_S, simd::I32X4_ADD),
-                        (1, false, true, false) => (simd::I32X4_EXTEND_LOW_I16X8_U, simd::I32X4_ADD),
-                        (1, true, true, false) => (simd::I32X4_EXTEND_HIGH_I16X8_U, simd::I32X4_ADD),
-                        (2, false, false, false) => (simd::I64X2_EXTEND_LOW_I32X4_S, simd::I64X2_ADD),
-                        (2, true, false, false) => (simd::I64X2_EXTEND_HIGH_I32X4_S, simd::I64X2_ADD),
-                        (2, false, true, false) => (simd::I64X2_EXTEND_LOW_I32X4_U, simd::I64X2_ADD),
-                        (2, true, true, false) => (simd::I64X2_EXTEND_HIGH_I32X4_U, simd::I64X2_ADD),
-                        (1, false, false, true) => (simd::I32X4_EXTEND_LOW_I16X8_S, simd::I32X4_SUB),
-                        (1, true, false, true) => (simd::I32X4_EXTEND_HIGH_I16X8_S, simd::I32X4_SUB),
-                        (1, false, true, true) => (simd::I32X4_EXTEND_LOW_I16X8_U, simd::I32X4_SUB),
-                        (1, true, true, true) => (simd::I32X4_EXTEND_HIGH_I16X8_U, simd::I32X4_SUB),
-                        (2, false, false, true) => (simd::I64X2_EXTEND_LOW_I32X4_S, simd::I64X2_SUB),
-                        (2, true, false, true) => (simd::I64X2_EXTEND_HIGH_I32X4_S, simd::I64X2_SUB),
-                        (2, false, true, true) => (simd::I64X2_EXTEND_LOW_I32X4_U, simd::I64X2_SUB),
-                        (2, true, true, true) => (simd::I64X2_EXTEND_HIGH_I32X4_U, simd::I64X2_SUB),
-                        _ => {
-                            return self.refuse(format!("widening add of size {size} at 0x{addr:x}"))
-                        }
+                // saddl/ssubl widen both sources into lanes as wide as the destination's and add or
+                // subtract them; saddw/ssubw widen one source and accumulate it into the
+                // destination, which is already that wide. Opcode bit 2 subtracts, bit 1 says the
+                // source alone widens, and the q bit takes the high half of a source.
+                if op & 0b11001 == 0 {
+                    let widen = match (size, q, u) {
+                        (0, false, false) => simd::I16X8_EXTEND_LOW_I8X16_S,
+                        (0, true, false) => simd::I16X8_EXTEND_HIGH_I8X16_S,
+                        (0, false, true) => simd::I16X8_EXTEND_LOW_I8X16_U,
+                        (0, true, true) => simd::I16X8_EXTEND_HIGH_I8X16_U,
+                        (1, false, false) => simd::I32X4_EXTEND_LOW_I16X8_S,
+                        (1, true, false) => simd::I32X4_EXTEND_HIGH_I16X8_S,
+                        (1, false, true) => simd::I32X4_EXTEND_LOW_I16X8_U,
+                        (1, true, true) => simd::I32X4_EXTEND_HIGH_I16X8_U,
+                        (2, false, false) => simd::I64X2_EXTEND_LOW_I32X4_S,
+                        (2, true, false) => simd::I64X2_EXTEND_HIGH_I32X4_S,
+                        (2, false, true) => simd::I64X2_EXTEND_LOW_I32X4_U,
+                        (2, true, true) => simd::I64X2_EXTEND_HIGH_I32X4_U,
+                        _ => return self.refuse(format!("widening of size {size} at 0x{addr:x}")),
+                    };
+                    let acc = match (size, op & 0b00100 != 0) {
+                        (0, false) => simd::I16X8_ADD,
+                        (0, true) => simd::I16X8_SUB,
+                        (1, false) => simd::I32X4_ADD,
+                        (1, true) => simd::I32X4_SUB,
+                        (_, false) => simd::I64X2_ADD,
+                        (_, true) => simd::I64X2_SUB,
                     };
                     self.getv(rm);
-                    self.f.simd(ext);
+                    self.f.simd(widen);
                     self.f.ls(L_V0);
                     self.getv(rn);
+                    if op & 0b00010 == 0 {
+                        self.f.simd(widen);
+                    }
                     self.f.lg(L_V0);
                     self.f.simd(acc);
                     self.setv(rd);

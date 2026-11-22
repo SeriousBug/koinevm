@@ -9,6 +9,12 @@ uaddw 18 07 06 05 04 03 02 01 29 07 06 05 04 03 02 01
 uaddw2 3a 07 06 05 04 03 02 01 4b 07 06 05 04 03 02 01
 uaddw_s 1d 0c 0b 0a 2e 0c 0b 0a 3f 0c 0b 0a 50 0c 0b 0a
 uaddw2_s 61 0c 0b 0a 72 0c 0b 0a 83 0c 0b 0a 94 0c 0b 0a
+uaddw_b 12 01 23 01 34 01 45 01 56 01 67 01 78 01 89 01
+uaddw2_b 9a 01 ab 01 bc 01 cd 01 de 01 ef 01 00 02 11 01
+ssubl_b 78 00 78 00 78 00 78 00 78 00 78 00 78 00 78 ff
+ssubl2_b 97 ff a8 ff b9 ff ca ff db ff ec ff fd ff 0e 00
+ssubw_b f4 02 e3 02 d2 02 c1 02 b0 02 9f 02 8e 02 7d 03
+ssubw2_b 6c 03 5b 03 4a 03 39 03 28 03 17 03 06 03 f5 02
 add_d 42 00 00 00 00 00 00 00 64 00 00 00 00 00 00 00
 addp 31
 total ff00

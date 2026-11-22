@@ -121,6 +121,24 @@ int main(void) {
     sum32 = vaddw_high_u16(acc32, w);
     hex("uaddw2_s", &sum32);
 
+    // The eight-bit widening forms, which the bytes of a checksum take.
+    uint16x8_t acc16 = vdupq_n_u16(0x0102);
+    uint16x8_t sum16 = vaddw_u8(acc16, vget_low_u8(b));
+    hex("uaddw_b", &sum16);
+    sum16 = vaddw_high_u8(acc16, b);
+    hex("uaddw2_b", &sum16);
+
+    int8x16_t sb = vreinterpretq_s8_u8(b);
+    int16x8_t diff = vsubl_s8(vget_low_s8(sb), vget_high_s8(sb));
+    hex("ssubl_b", &diff);
+    diff = vsubl_high_s8(sb, vdupq_n_s8(1));
+    hex("ssubl2_b", &diff);
+    int16x8_t accs = vdupq_n_s16(0x0304);
+    diff = vsubw_s8(accs, vget_low_s8(sb));
+    hex("ssubw_b", &diff);
+    diff = vsubw_high_s8(accs, sb);
+    hex("ssubw2_b", &diff);
+
     uint64x2_t both = vaddq_u64(q, q2);
     hex("add_d", &both);
     printf("addp %llx\n", (unsigned long long)vaddvq_u64(q));

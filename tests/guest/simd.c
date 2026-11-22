@@ -494,6 +494,23 @@ static void setup(void) {
     X(cmhs_2d, "cmhs 2d", "cmhs v2.2d, v0.2d, v1.2d")                                           \
     X(cmhi_16b, "cmhi 16b", "cmhi v2.16b, v0.16b, v1.16b")                                      \
     X(cmhi_4s, "cmhi 4s", "cmhi v2.4s, v0.4s, v1.4s")                                           \
+    /* saddl/ssubl widen both sources, saddw/ssubw widen one into a destination that wide. */   \
+    X(saddl_8h, "saddl 8h", "saddl v2.8h, v0.8b, v1.8b")                                        \
+    X(saddl2_8h, "saddl2 8h", "saddl2 v2.8h, v0.16b, v1.16b")                                   \
+    X(uaddl_8h, "uaddl 8h", "uaddl v2.8h, v0.8b, v1.8b")                                        \
+    X(uaddl2_8h, "uaddl2 8h", "uaddl2 v2.8h, v0.16b, v1.16b")                                   \
+    X(ssubl_8h, "ssubl 8h", "ssubl v2.8h, v0.8b, v1.8b")                                        \
+    X(ssubl2_8h, "ssubl2 8h", "ssubl2 v2.8h, v0.16b, v1.16b")                                   \
+    X(usubl_8h, "usubl 8h", "usubl v2.8h, v0.8b, v1.8b")                                        \
+    X(usubl2_8h, "usubl2 8h", "usubl2 v2.8h, v0.16b, v1.16b")                                   \
+    X(saddw_8h, "saddw 8h", "mov v2.16b, v3.16b\n saddw v2.8h, v2.8h, v0.8b")                   \
+    X(saddw2_8h, "saddw2 8h", "mov v2.16b, v3.16b\n saddw2 v2.8h, v2.8h, v0.16b")               \
+    X(uaddw_8h, "uaddw 8h", "mov v2.16b, v3.16b\n uaddw v2.8h, v2.8h, v0.8b")                   \
+    X(uaddw2_8h, "uaddw2 8h", "mov v2.16b, v3.16b\n uaddw2 v2.8h, v2.8h, v0.16b")               \
+    X(ssubw_8h, "ssubw 8h", "mov v2.16b, v3.16b\n ssubw v2.8h, v2.8h, v0.8b")                   \
+    X(ssubw2_8h, "ssubw2 8h", "mov v2.16b, v3.16b\n ssubw2 v2.8h, v2.8h, v0.16b")               \
+    X(usubw_8h, "usubw 8h", "mov v2.16b, v3.16b\n usubw v2.8h, v2.8h, v0.8b")                   \
+    X(usubw2_8h, "usubw2 8h", "mov v2.16b, v3.16b\n usubw2 v2.8h, v2.8h, v0.16b")               \
     /* The widening multiplies: a product is twice the width of its factors, so the pairs and the
      * halves matter more than in any other form. */                                              \
     X(umull_2d, "umull 2d", "umull v2.2d, v0.2s, v1.2s")                                         \
