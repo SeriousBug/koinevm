@@ -198,6 +198,28 @@ static void setup(void) {
       "st1 {v0.16b}, [x9], #16\n st1 {v1.16b}, [x9], #16\n sub x9, x9, #32\n"                    \
       " ld1 {v2.16b}, [x9], #16\n ld1 {v3.16b}, [x9], #16\n str q3, [%2, #16]")                  \
     X(ld1_st1_16b, "ld1/st1 16b", "ld1 {v2.16b}, [%0]\n st1 {v2.16b}, [x9]\n ldr q2, [x9]")     \
+    /* The replicating loads take one element of each of the nregs elements the address      \
+     * names and fill a register with it, so the destinations are a run of registers. */     \
+    X(ld1r_16b, "ld1r 16b", "ld1r {v2.16b}, [%0]")                                           \
+    X(ld1r_1d, "ld1r 1d", "ld1r {v2.1d}, [%0]")                                              \
+    X(ld2r_8h, "ld2r 8h", "ld2r {v2.8h, v3.8h}, [%0]\n str q3, [%2, #16]")                   \
+    X(ld2r_4s, "ld2r 4s", "ld2r {v2.4s, v3.4s}, [%0]\n str q3, [%2, #16]")                   \
+    X(ld3r_4s, "ld3r 4s",                                                                    \
+      "ld3r {v2.4s, v3.4s, v4.4s}, [%0]\n str q3, [%2, #16]\n mov v2.16b, v4.16b")           \
+    X(ld4r_4s, "ld4r 4s",                                                                    \
+      "ld4r {v2.4s, v3.4s, v4.4s, v5.4s}, [%0]\n str q3, [%2, #16]")                         \
+    X(ld4r_4s_hi, "ld4r 4s, the far pair",                                                   \
+      "ld4r {v2.4s, v3.4s, v4.4s, v5.4s}, [%0]\n mov v2.16b, v4.16b\n mov v3.16b, v5.16b\n str q3, [%2, #16]") \
+    X(ld4r_2d, "ld4r 2d",                                                                    \
+      "ld4r {v2.2d, v3.2d, v4.2d, v5.2d}, [%0]\n str q3, [%2, #16]")                         \
+    X(ld4r_2d_hi, "ld4r 2d, the far pair",                                                   \
+      "ld4r {v2.2d, v3.2d, v4.2d, v5.2d}, [%0]\n mov v2.16b, v4.16b\n mov v3.16b, v5.16b\n str q3, [%2, #16]") \
+    X(ld2r_4s_pst, "ld2r 4s post-index",                                                     \
+      "mov x10, x9\n str q0, [x9]\n ld2r {v2.4s, v3.4s}, [x9], #8\n str q3, [%2, #16]\n"     \
+      " sub x9, x9, x10\n str x9, [%2, #24]")                                                \
+    X(ld4r_4s_pst, "ld4r 4s post-index",                                                     \
+      "mov x10, x9\n str q0, [x9]\n ld4r {v2.4s, v3.4s, v4.4s, v5.4s}, [x9], #16\n"          \
+      " str q3, [%2, #16]\n sub x9, x9, x10\n str x9, [%2, #24]")                            \
     /* The interleaved structures: two, three and four registers, in an element width each. */   \
     X(st2_16b, "st2 16b",                                                                        \
       "st2 {v0.16b, v1.16b}, [x9]\n ldr q2, [x9]\n str q2, [%2]\n ldr q2, [x9, #16]\n"          \

@@ -6592,23 +6592,28 @@ impl<'a> RegionEmitter<'a> {
                     }
                 }
             }
-            Insn::VecLd1r { q, size, post, rn, rt } => {
+            Insn::VecLd1r { q, nregs, size, post, rn, rt } => {
                 let bits = 8u32 << size;
-                self.addr_base_off(rn, 0);
-                self.f.lg(L_T1);
-                self.f.ls(L_T2);
+                let bytes = i64::from(bits / 8);
                 let acc = match bits {
                     8 => Access::VLoad8Splat,
                     16 => Access::VLoad16Splat,
                     32 => Access::VLoad32Splat,
                     _ => Access::VLoad64Splat,
                 };
-                self.load_access(L_T1, acc);
-                if !q {
-                    self.f.v128c(low_half_mask());
-                    self.f.simd(simd::V128_AND);
+                self.addr_base_off(rn, 0);
+                self.f.lg(L_T1);
+                self.f.ls(L_T2);
+                for i in 0..nregs {
+                    // Each destination replicates the element at its own offset from the address.
+                    self.addr_base_off(rn, i as i64 * bytes);
+                    self.load_access(L_T1, acc);
+                    if !q {
+                        self.f.v128c(low_half_mask());
+                        self.f.simd(simd::V128_AND);
+                    }
+                    self.setv((rt + i) & 31);
                 }
-                self.setv(rt);
                 if let Some(index) = post {
                     match index {
                         PostIndex::Imm(imm) => self.writeback(rn, L_T2, imm),

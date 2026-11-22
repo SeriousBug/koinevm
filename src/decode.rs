@@ -118,8 +118,9 @@ pub enum Insn {
     /// `ld2`/`st2`, `ld3`/`st3`, `ld4`/`st4`: the registers interleaved in memory one element at a
     /// time. `e` is an element in bytes, `lanes` the elements each register holds.
     VecStruct { is_load: bool, count: u32, e: u32, lanes: u32, q: bool, post: Option<PostIndex>, rn: u32, rt: u32 },
-    /// `ld1r`: load one element and replicate it across the register.
-    VecLd1r { q: bool, size: u32, post: Option<PostIndex>, rn: u32, rt: u32 },
+    /// `ld1r`..`ld4r`: one element of each of `nregs` consecutive elements, replicated across the
+    /// register it lands in, so the destinations are `rt` to `rt + nregs - 1`.
+    VecLd1r { q: bool, nregs: u32, size: u32, post: Option<PostIndex>, rn: u32, rt: u32 },
     /// One lane of one to four registers: `ld1 {v0.b}[3], [x1]` and the stores and multi-structure
     /// forms of the same shape. `size` is the element width in bytes as a shift.
     VecLane { is_load: bool, nregs: u32, size: u32, index: u32, post: Option<PostIndex>, rn: u32, rt: u32 },
@@ -791,18 +792,18 @@ fn decode_simd_multi(w: u32) -> Insn {
         // in bits 29:24 is what separates this group from the whole-register one at 001100. The
         // opcode's top two bits are 11 for the replicating forms, so they are the ones at 1100.
         let opcode = (w >> 12) & 0xf;
+        let nregs = 1 + 2 * ((opcode >> 1) & 1) + ((w >> 21) & 1);
         if opcode >> 2 == 3 {
-            let count = 1 + (opcode & 3);
+            // The replicating forms take one element out of each of the nregs elements the address
+            // names and fill a register with it, so the count is the same field it is below.
             let size = (w >> 10) & 3;
-            if count != 1 {
-                return Insn::Undefined;
-            }
             return Insn::VecLd1r {
                 q,
+                nregs,
                 size,
                 post: if post_index {
                     Some(if rm == 31 {
-                        PostIndex::Imm(1 << size)
+                        PostIndex::Imm(i64::from(nregs << size))
                     } else {
                         PostIndex::Reg(rm)
                     })
@@ -816,7 +817,6 @@ fn decode_simd_multi(w: u32) -> Insn {
         if opcode >> 2 > 2 {
             return Insn::Undefined;
         }
-        let nregs = 1 + 2 * ((opcode >> 1) & 1) + ((w >> 21) & 1);
         let size = match (opcode >> 2, (w >> 10) & 3) {
             (0, _) => 0,
             (1, _) => 1,
