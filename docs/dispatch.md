@@ -197,16 +197,31 @@ With the register file in globals, python3's module went from 66.1 MB to 49.8 MB
 | `git --version` | 366 ms | 281 ms |
 | a bash loop of 2,000 iterations | 964 ms | 674 ms |
 
+Re-measured on the build of 2026-11-22, after later emitter work, the modules are about half of that
+again:
+
+| | guest instructions | wasm | per instruction |
+|---|---:|---:|---:|
+| `/usr/bin/git` | 668,056 | 22.5 MB | 33.7 bytes |
+| `/usr/bin/python3.11` | 670,191 | 26.6 MB | 39.7 bytes |
+| `/bin/true` and its `ld.so` | 31,993 | 1.30 MB | 40.6 bytes |
+
+The 68 and 80 bytes per guest instruction quoted above for bun and gh date from before those changes
+and have not been re-measured: neither binary is in the tree. Take the rate as 34 bytes per guest
+instruction and 40 for code that carries vectors, and a module as four to six bytes of wasm per byte
+of guest instructions.
+
 A register read is a `global.get` now instead of a `local.get`: 0.203 ns per access against 0.099 in
 a register-only loop, about 0.31 ns more per guest instruction. An imported global is slower still,
 0.364 ns, which is why the image defines the file and a page module imports it rather than the
 other way round. The FPCR and the poll's counter are globals for the same reason.
 
-A `return_call_indirect` straight to the next region would not have helped, because a tail call
-pushes its arguments in the caller too, which is the cost this removed. What is left of that idea is
-a signature that carries fewer registers, which needs several region types and a dispatch word that
-names one, or leaving the guest's state in linear memory, which costs a load and a store per
-instruction instead.
+A `return_call_indirect` straight to the next region did not help while the register file was the
+region's parameter list, because a tail call pushes its arguments in the caller too, and that push
+was the cost. The file is in globals now, so a tail call carries one i32 block index and nothing
+else, and the argument no longer holds. What is left to remove at a transfer is the hash probe, the
+`SHADOW_PC` store the dispatcher makes on every dispatch, and the callee's prologue. `docs/todo.md`
+has that thread.
 
 ## What it costs, and what stops bun
 
