@@ -6,7 +6,7 @@
 // in its dispatch table, and resumes the same run.
 
 import { spawn } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +16,14 @@ import { PTE } from "./addressspace.mjs";
 let imageSerial = 0;
 
 const SHADOW_PC = 0x108;
+/// The translations a run makes, in order, for `tools/replay-page.mjs` to time on their own:
+/// `KOINEVM_DUMP_REQUESTS=<file>`. The configuration goes first, so a replay asks the translator
+/// for what the run asked for.
+const dumped = [];
+process.on("exit", () => {
+  const file = process.env.KOINEVM_DUMP_REQUESTS;
+  if (file && dumped.length) writeFileSync(file, dumped.join(""));
+});
 /// One helper per access shape, which the image exports and a page module imports: `N_ACCESS` in
 /// src/emit.rs.
 const ACCESS_HELPERS = 23;
@@ -53,22 +61,21 @@ export class Lineage {
 }
 
 /// The translator, kept alive: a page costs one request, and the process is not restarted for it.
+///
+/// An answer is a line of JSON and, when the line names a `bytes` count, that many bytes of module
+/// after it. The bytes stay binary: a page's module is tens of kilobytes, and a hex string of it is
+/// the part of a translation that costs the most on both sides of the pipe.
 export class Translator {
   constructor(bin) {
     this.child = spawn(bin, ["page"], { stdio: ["pipe", "pipe", "inherit"] });
     this.pending = [];
-    this.buffer = "";
+    this.buffer = Buffer.alloc(0);
+    this.expect = 0;
+    this.head = null;
     this.dead = null;
-    this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk) => {
-      this.buffer += chunk;
-      let nl;
-      while ((nl = this.buffer.indexOf("\n")) >= 0) {
-        const line = this.buffer.slice(0, nl);
-        this.buffer = this.buffer.slice(nl + 1);
-        const resolve = this.pending.shift();
-        if (resolve) resolve(JSON.parse(line));
-      }
+      this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+      this.pump();
     });
     this.child.on("exit", (code) => {
       this.dead = code;
@@ -76,8 +83,44 @@ export class Translator {
     });
   }
 
+  /// Take `n` bytes off the front of what has arrived.
+  take(n) {
+    const out = this.buffer.subarray(0, n);
+    this.buffer = n === this.buffer.length ? Buffer.alloc(0) : this.buffer.subarray(n);
+    return out;
+  }
+
+  pump() {
+    for (;;) {
+      if (this.head !== null) {
+        if (this.buffer.length < this.expect) return;
+        const reply = this.head;
+        reply.wasm = this.take(this.expect);
+        this.head = null;
+        this.expect = 0;
+        const resolve = this.pending.shift();
+        if (resolve) resolve(reply);
+        continue;
+      }
+      const nl = this.buffer.indexOf(0x0a);
+      if (nl < 0) return;
+      const reply = JSON.parse(this.take(nl).toString("utf8"));
+      this.take(1);
+      if (reply.bytes > 0) {
+        this.head = reply;
+        this.expect = reply.bytes;
+        continue;
+      }
+      const resolve = this.pending.shift();
+      if (resolve) resolve(reply);
+    }
+  }
+
   ask(request) {
     if (this.dead !== null) return Promise.resolve({ ok: false, error: "translator is gone" });
+    if (process.env.KOINEVM_DUMP_REQUESTS && (request.startsWith("page ") || request.startsWith("cfg "))) {
+      dumped.push(request + "\n");
+    }
     return new Promise((resolve) => {
       this.pending.push(resolve);
       this.child.stdin.write(request + "\n");
@@ -455,7 +498,7 @@ export class Mach {
       if (!answer.ok) throw new Error(`translating 0x${pc.toString(16)}: ${answer.error}`);
       let module;
       try {
-        module = new WebAssembly.Module(Buffer.from(answer.wasm, "hex"));
+        module = new WebAssembly.Module(answer.wasm);
       } catch (e) {
         throw new Error(`the page at ${where(pc)} does not validate: ${e.message}`);
       }
@@ -471,7 +514,7 @@ export class Mach {
       }
       if (process.env.KOINEVM_TRACE_PAGES) {
         console.error(
-          `page ${where(pc)}: ${page.regions.length} regions, ${answer.wasm.length / 2} bytes wasm` +
+          `page ${where(pc)}: ${page.regions.length} regions, ${answer.wasm.length} bytes wasm` +
             (page.unsupported.length ? `, ${page.unsupported.length} gaps` : ""),
         );
         for (const [at, word, why] of page.unsupported) {

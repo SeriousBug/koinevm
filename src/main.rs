@@ -116,15 +116,6 @@ fn patch_page(image: &mut elf::Elf, at: u64, hex: &str) -> Result<(), String> {
     Err(format!("page 0x{page:x} is in no segment"))
 }
 
-/// Hex, because the module travels over the same pipe as the request that asked for it.
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 /// A JSON string literal, with the escaping the messages in this program need.
 fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -443,6 +434,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 let req: Vec<&str> = line.split_whitespace().collect();
                 let mut reply = String::new();
+                // A page answer names the module in a length and then writes its bytes, because hex
+                // costs more than the translation of the page does.
+                let mut binary: Vec<u8> = Vec::new();
                 match req.first().copied() {
                     Some("cfg") => {
                         for a in &req[1..] {
@@ -463,7 +457,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         reply.push_str("{\"ok\":true}");
                     }
                     Some("page") => {
-                        let parsed = (|| -> Result<String, String> {
+                        let parsed = (|| -> Result<(String, Vec<u8>), String> {
                             let path = req.get(1).ok_or("page needs an image")?.to_string();
                             let base = u64::from_str_radix(req.get(2).ok_or("page needs a base")?, 16)
                                 .map_err(|_| "bad base")?;
@@ -508,12 +502,13 @@ fn run(args: &[String]) -> Result<(), String> {
                                         format!("[{a},\"{word:08x}\",{}]", json_str(why))
                                     })
                                     .collect();
-                                return Ok(format!(
-                                    "{{\"ok\":true,\"wasm\":\"{}\",\"regions\":[{}],\"unsupported\":[{}]}}",
-                                    hex(&res.wasm),
+                                let head = format!(
+                                    "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"unsupported\":[{}]}}",
+                                    res.wasm.len(),
                                     regions.join(","),
                                     gaps.join(",")
-                                ));
+                                );
+                                return Ok((head, res.wasm));
                             }
                             let mut fresh: Option<elf::Elf> = None;
                             if let Some(hex) = req.get(4) {
@@ -561,15 +556,19 @@ fn run(args: &[String]) -> Result<(), String> {
                                     format!("[{a},\"{word:08x}\",{}]", json_str(why))
                                 })
                                 .collect();
-                            Ok(format!(
-                                "{{\"ok\":true,\"wasm\":\"{}\",\"regions\":[{}],\"unsupported\":[{}]}}",
-                                hex(&res.wasm),
+                            let head = format!(
+                                "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"unsupported\":[{}]}}",
+                                res.wasm.len(),
                                 regions.join(","),
                                 gaps.join(",")
-                            ))
+                            );
+                            Ok((head, res.wasm))
                         })();
                         match parsed {
-                            Ok(text) => reply.push_str(&text),
+                            Ok((head, wasm)) => {
+                                reply.push_str(&head);
+                                binary = wasm;
+                            }
                             Err(e) => {
                                 reply.push_str(&format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)))
                             }
@@ -609,7 +608,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 // The host may be gone: a reply that goes into a closed pipe ends this process
                 // quietly, which is what a helper whose owner has exited should do.
                 let mut out = std::io::stdout();
-                if writeln!(out, "{reply}").is_err() || out.flush().is_err() {
+                let mut sent = out.write_all(reply.as_bytes()).is_ok() && out.write_all(b"\n").is_ok();
+                if sent && !binary.is_empty() {
+                    sent = out.write_all(&binary).is_ok();
+                }
+                if !sent || out.flush().is_err() {
                     return Ok(());
                 }
             }

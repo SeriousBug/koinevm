@@ -1307,7 +1307,7 @@ pub fn translate(
         if region_index.contains_key(&start) {
             continue;
         }
-        let region = discover_region(start, &insns, &stops, &claimed);
+        let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed);
         if region.blocks.is_empty() {
             continue;
         }
@@ -1707,7 +1707,7 @@ fn split_region(region: Region) -> Vec<Region> {
 fn discover_region(
     entry: u64,
     insns: &BTreeMap<u64, Insn>,
-    entries: &BTreeSet<u64>,
+    is_stop: &dyn Fn(u64) -> bool,
     claimed: &BTreeSet<u64>,
 ) -> Region {
     // Pass 1: find every block start. A block runs from its start to the first terminator, which
@@ -1749,10 +1749,7 @@ fn discover_region(
                 }
             }
             for s in succ {
-                if (!entries.contains(&s) || s == entry)
-                    && !claimed.contains(&s)
-                    && !starts.contains(&s)
-                {
+                if (!is_stop(s) || s == entry) && !claimed.contains(&s) && !starts.contains(&s) {
                     worklist.push(s);
                 }
             }
@@ -1771,7 +1768,7 @@ fn discover_region(
         let mut list = Vec::new();
         let mut a = start;
         loop {
-            if a != start && (starts.contains(&a) || entries.contains(&a) || claimed.contains(&a)) {
+            if a != start && (starts.contains(&a) || is_stop(a) || claimed.contains(&a)) {
                 break;
             }
             let Some(&ins) = insns.get(&a) else { break };
@@ -8555,33 +8552,32 @@ pub fn translate_page(
 ) -> Result<PageOutput, String> {
     let page = at & !0xfff;
     let insns = &site.insns;
-    let mut entries = site.entries.clone();
+    let entries = &site.entries;
     let pointer_entries = &site.pointer_entries;
     if !insns.contains_key(&at) {
         return Err(format!("0x{at:x} is not an instruction of this image"));
     }
     // The address that was reached is an entry point by definition: nothing else in the image has
-    // to branch to it for it to be executed.
-    entries.insert(at);
+    // to branch to it for it to be executed. It is asked about here rather than written into the
+    // site, because the entry set of a program the size of a browser is a hundred thousand
+    // addresses and copying it costs more than translating the page does.
+    let is_stop = |pc: u64| pc == at || entries.contains(&pc) || pointer_entries.contains(&pc);
 
-    let starts: Vec<u64> = std::iter::once(at)
-        .chain(
-            entries
-                .iter()
-                .chain(pointer_entries.iter())
-                .filter(|&&e| e != at && e & !0xfff == page)
-                .copied(),
-        )
-        .collect();
+    let mut starts: Vec<u64> = Vec::new();
+    starts.push(at);
+    for &e in entries.range(page..page + 0x1000).chain(pointer_entries.range(page..page + 0x1000)) {
+        if e != at {
+            starts.push(e);
+        }
+    }
 
     let mut regions: Vec<Region> = Vec::new();
-    let stops: BTreeSet<u64> = entries.union(pointer_entries).copied().collect();
     let mut claimed: BTreeSet<u64> = BTreeSet::new();
     for start in starts {
         if regions.iter().any(|r| r.blocks[0].addr == start) {
             continue;
         }
-        let region = discover_region(start, insns, &stops, &claimed);
+        let region = discover_region(start, insns, &is_stop, &claimed);
         if region.blocks.is_empty() {
             continue;
         }
@@ -8630,7 +8626,7 @@ pub fn translate_page(
             .enumerate()
             .take(keep)
             .filter(|(bi, b)| {
-                *bi == 0 || (!failed[i] && (handed.contains(&b.addr) || stops.contains(&b.addr)))
+                *bi == 0 || (!failed[i] && (handed.contains(&b.addr) || is_stop(b.addr)))
             })
             .map(|(bi, b)| (bi as u32, b.addr))
             .collect();
