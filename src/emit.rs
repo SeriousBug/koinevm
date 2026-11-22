@@ -52,7 +52,8 @@ pub const L_F1: u32 = L_F0 + 1;
 /// Where an f32 waits while FPCR's settings are applied to it.
 pub const L_S0: u32 = L_F1 + 1;
 /// The poll's budget while a region runs: a local, because a backward branch decrements it and a
-/// mutable global would have to be written through to memory every iteration.
+/// mutable global would have to be written through to memory every iteration. A region starts it
+/// from the thread's own `poll_counter` global and hands what it has left back when it returns.
 pub const L_POLL: u32 = L_S0 + 1;
 /// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
 /// global each. wasm passes parameters by value, so a region that carried them in its signature
@@ -3327,10 +3328,21 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
+    /// Hand the budget a region has left back to the thread before leaving it. The local is what a
+    /// backward branch spends, and a region that reaches its end before the budget runs out would
+    /// otherwise forget what it spent: a thread that crosses regions often enough - a compiler
+    /// walking a graph, a loop with a call in it - would never reach a poll at all, and would hold
+    /// the host for as long as it kept working.
+    fn keep_budget(&mut self) {
+        self.f.lg(L_POLL);
+        self.f.gs(self.ids.poll_counter);
+    }
+
     fn emit_return_const(&mut self, target: u64) {
         self.f.mark();
         self.handed.insert(target);
         let at = self.f.body.len();
+        self.keep_budget();
         self.f.i64c(target as i64);
         self.f.op(RETURN);
         self.bytes.exit += self.f.body.len() - at;
@@ -3339,6 +3351,7 @@ impl<'a> RegionEmitter<'a> {
     fn emit_return_reg(&mut self, r: u32) {
         self.f.mark();
         let at = self.f.body.len();
+        self.keep_budget();
         if r == 31 {
             self.f.i64c(0);
         } else {

@@ -8,7 +8,9 @@
 #
 # The requests of one run are replayed into the translator on their own, which times the ask without
 # a guest around it. Both bounds are wide: the point is to catch a translation that got an order of
-# magnitude dearer, not to hold a machine to a microsecond.
+# magnitude dearer, or a thread that stopped giving the host the CPU back, not to hold a machine to a
+# microsecond. The sleep bound is the lateness a window holds: the guest's own engine compiles the
+# loop and the callback while the timer waits, which is work it does natively too.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -66,8 +68,8 @@ if [ -z "$worst" ]; then
     echo "FAIL pages: the guest printed no sleep"
     exit 1
 fi
-if ! awk -v w="$worst" 'BEGIN { exit !(w <= 400) }'; then
-    echo "FAIL pages: a 60 ms sleep took ${worst} ms, over the 400 ms bound"
+if ! awk -v w="$worst" 'BEGIN { exit !(w <= 150) }'; then
+    echo "FAIL pages: a 60 ms sleep took ${worst} ms, over the 150 ms bound"
     exit 1
 fi
 echo "ok   pages"
