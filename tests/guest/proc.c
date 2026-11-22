@@ -262,14 +262,24 @@ int main(void) {
     check(n > 0 && starts_with(buf, "Linux version "), "/proc/version says Linux", n);
     check(n > 0 && contains(buf, n, "6.1.0-koinevm"), "/proc/version has the release", n);
 
+    // How many processors this machine has is the run's business, but the two files that report it
+    // have to say the same number: `cpuinfo` describes each of them and `stat` counts each one.
     n = slurp("/proc/cpuinfo");
-    check(n > 0 && lines_with(buf, n, "processor") == 1, "/proc/cpuinfo lists one processor", n);
+    int processors = lines_with(buf, n, "processor");
+    check(n > 0 && processors >= 1, "/proc/cpuinfo lists a processor", n);
     check(n > 0 && contains(buf, n, "Features"), "/proc/cpuinfo has features", n);
+    check(n > 0 && contains(buf, n, "model name"), "/proc/cpuinfo names the processor", n);
 
-    n = slurp("/proc/stat");
-    check(n > 0 && lines_with(buf, n, "cpu ") == 1, "/proc/stat has the totals line", n);
-    check(n > 0 && lines_with(buf, n, "cpu0 ") == 1, "/proc/stat has one cpu line", n);
-    check(n > 0 && field_value(buf, n, "btime") > 1000000000, "/proc/stat has the boot time", n);
+    static char statbuf[8192];
+    long sn = slurp("/proc/stat");
+    for (long i = 0; i < sn && i < (long)sizeof statbuf - 1; i++) statbuf[i] = buf[i];
+    check(sn > 0 && lines_with(buf, sn, "cpu ") == 1, "/proc/stat has the totals line", sn);
+    check(sn > 0 && lines_with(buf, sn, "cpu0 ") == 1, "/proc/stat has a cpu0 line", sn);
+    check(
+        lines_with(statbuf, sn, "cpu1 ") == (processors > 1 ? 1 : 0),
+        "/proc/stat counts every cpu the machine has",
+        sn);
+    check(sn > 0 && field_value(buf, sn, "btime") > 1000000000, "/proc/stat has the boot time", sn);
 
     n = slurp("/proc/meminfo");
     check(n > 0 && field_value(buf, n, "MemTotal") > 0, "/proc/meminfo has a total", n);

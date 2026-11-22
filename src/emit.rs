@@ -215,10 +215,12 @@ pub mod trap {
     pub const WRITE: i32 = 5;
 }
 
-/// Four 4 GiB memories. A program that reserves a region of its own needs one of them for its own
-/// heap and images, and a run of free addresses above that long enough for the reservation itself:
-/// a wasm engine asks for ten gigabytes in one piece, which is every chunk but the first.
-pub const DEFAULT_MEM_PAGES: u32 = 262144;
+/// Thirty-two 4 GiB memories, a hundred and twenty-eight gigabytes of address space. A program that
+/// reserves a region of its own needs one of them for its own heap and images, and a run of free
+/// addresses above that long enough for the reservation itself: a wasm engine asks for ten
+/// gigabytes in one piece, and a browser or a bundler asks for several of them, each in one piece
+/// and each with its own guard.
+pub const DEFAULT_MEM_PAGES: u32 = 2 * 1024 * 1024;
 pub const STACK_RESERVE: u64 = 8 * 1024 * 1024;
 
 /// A wasm32 linear memory holds at most 4 GiB, so a guest address space bigger than that is a
