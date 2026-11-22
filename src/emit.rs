@@ -1029,23 +1029,30 @@ fn emit_chunk_access(
 
 /// A fault the access function raises: the kind, the address, and a pc of zero, because the
 /// function is shared by every site that names it and there is no one instruction to report.
-fn access_trap(f: &mut Func, kind: i32) {
+fn access_trap(f: &mut Func, kind: i32, pc: Option<u32>) {
     f.i32c(kind);
     f.lg(0);
-    f.i32c(0);
+    match pc {
+        Some(p) => {
+            f.lg(p);
+        }
+        None => {
+            f.i32c(0);
+        }
+    }
     f.call(1);
     f.op(UNREACHABLE);
 }
 
 /// The bound, the page's bits, and the access itself, against the first memory.
-fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan) {
+fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan, pc: Option<u32>) {
     let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
     f.lg(0);
     f.i64c((plan.mem_size - shape.width) as i64);
     f.op(I64_GT_U);
     f.op(IF);
     f.body.push(0x40);
-    access_trap(f, trap::RANGE);
+    access_trap(f, trap::RANGE, pc);
     f.end();
 
     // The page of the first byte, and of the last one when the access does not stay inside a page.
@@ -1074,7 +1081,7 @@ fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan) {
     f.op(I32_NE);
     f.op(IF);
     f.body.push(0x40);
-    access_trap(f, if shape.store { trap::WRITE } else { trap::READ });
+    access_trap(f, if shape.store { trap::WRITE } else { trap::READ }, pc);
     f.end();
 
     f.lg(0);
@@ -1088,9 +1095,19 @@ fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan) {
 /// One access to a guest page, as a function of its own: the address, and the value of a store.
 /// An address space of more than one memory is answered here too, so the site that names this
 /// function is a call whatever the address space is.
-fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan, far: u32) -> u32 {
+fn emit_access_fn(
+    m: &mut Module,
+    ty: u32,
+    shape: &AccessShape,
+    plan: &Plan,
+    far: u32,
+    fault_pc: bool,
+) -> u32 {
     let id = m.add_func(ty);
     let f = m.func_mut(id);
+    // The pc that a fault reports is the last parameter, which is the address the region was
+    // translated for.
+    let pc = if fault_pc { Some(if shape.store { 2 } else { 1 }) } else { None };
     if far != 0 {
         f.lg(0);
         f.i64c(32);
@@ -1100,14 +1117,21 @@ fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan, far
         f.op(IF);
         f.body.push(if shape.store { 0x40 } else { shape.value });
     }
-    near_access(f, shape, plan);
+    near_access(f, shape, plan, pc);
     if far != 0 {
         f.op(ELSE);
         f.lg(0);
         if shape.store {
             f.lg(1);
         }
-        f.i32c(0);
+        match pc {
+            Some(p) => {
+                f.lg(p);
+            }
+            None => {
+                f.i32c(0);
+            }
+        }
         f.call(far);
         f.end();
     }
@@ -1190,6 +1214,9 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
             chunks[acc.index()] = emit_chunk_access(m, ty, &shape, plan, into_scratch, out_of_scratch);
         }
     }
+    // A fault names the instruction that made it, which costs the site the immediate it takes to
+    // say which one, so the argument is there only when the run is being debugged.
+    let fault_pc = std::env::var_os("KOINEVM_FAULT_REPORTS").is_some();
     let mut access = [0u32; N_ACCESS];
     if !import_helpers {
         for acc in ACCESS_SHAPES {
@@ -1198,11 +1225,20 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
                 continue;
             }
             let ty = if shape.store {
-                m.ty(vec![I64, shape.value], vec![])
+                let mut params = vec![I64, shape.value];
+                if fault_pc {
+                    params.push(I32);
+                }
+                m.ty(params, vec![])
             } else {
-                m.ty(vec![I64], vec![shape.value])
+                let mut params = vec![I64];
+                if fault_pc {
+                    params.push(I32);
+                }
+                m.ty(params, vec![shape.value])
             };
-            access[acc.index()] = emit_access_fn(m, ty, &shape, plan, chunks[acc.index()]);
+            access[acc.index()] =
+                emit_access_fn(m, ty, &shape, plan, chunks[acc.index()], fault_pc);
         }
     }
     let ids = Ids {
@@ -1221,6 +1257,7 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         ty_region,
         chunks,
         access,
+        fault_pc,
     };
     Prelude { ids, ty_region }
 }
@@ -1477,9 +1514,12 @@ struct Ids {
     /// One function per access shape, for the addresses past the first memory.
     chunks: [u32; N_ACCESS],
     /// One function per scalar access shape, doing the bounds and page tests and the access. Zero
-    /// where a region carries the sequence itself: an address space of more than one memory, a
-    /// page translated at run time, and the vector forms.
+    /// where a region carries the sequence itself: a page translated at run time, and the vector
+    /// forms.
     access: [u32; N_ACCESS],
+    /// Whether an access function takes the pc of the instruction that calls it, so a fault names
+    /// it. `KOINEVM_FAULT_REPORTS=1`, off by default.
+    fault_pc: bool,
 }
 
 /// Every access a guest makes, as the shape the helper for it is emitted from: wasm names the
@@ -5388,6 +5428,10 @@ impl<'a> RegionEmitter<'a> {
         let shape = acc.shape();
         if let Some(id) = self.access_fn(acc) {
             self.f.lg(addr);
+            if self.ids.fault_pc {
+                let pc = self.cur_pc as i32;
+                self.f.i32c(pc);
+            }
             self.f.call(id);
             return;
         }
@@ -5415,6 +5459,10 @@ impl<'a> RegionEmitter<'a> {
         if let Some(id) = self.access_fn(acc) {
             self.f.lg(addr);
             self.push_value(value);
+            if self.ids.fault_pc {
+                let pc = self.cur_pc as i32;
+                self.f.i32c(pc);
+            }
             self.f.call(id);
             return;
         }

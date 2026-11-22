@@ -10,6 +10,9 @@
 # `KOINEVM_TRACK_SLOTS=1` translates with a table that records which entries the run dispatches to,
 # and `KOINEVM_CENSUS=1` prints that census when the run ends. `KOINEVM_EXITS=1` counts the exit
 # sites of every module translated, by kind: the translation writes them to its log.
+# `KOINEVM_FAULT_REPORTS=1` translates every memory access so that a fault names the instruction
+# that made it, which the host then prints; without it a fault names the address and the signal but
+# not the pc.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,7 +51,7 @@ digest() {
 # differ only in a character the sanitizer folds still get two modules.
 name=$(basename "$prog" | tr -c 'A-Za-z0-9_.-' '_')
 key=$name-$(printf '%s\0' "$prog" "$@" "$env" "$limit" | digest | cut -c1-32)
-key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}${KOINEVM_TRACK_SLOTS:+_slots}
+key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}${KOINEVM_TRACK_SLOTS:+_slots}${KOINEVM_FAULT_REPORTS:+_faultpc}
 wasm="target/tmp/rootfs_$key.wasm"
 mkdir -p target/tmp
 
