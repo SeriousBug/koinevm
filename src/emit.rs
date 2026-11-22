@@ -2461,9 +2461,11 @@ fn round_mask(esize: u32, value: u64) -> [u8; 16] {
 }
 
 /// The byte shuffle for zip1/zip2/uzp1/uzp2/trn1/trn2 at one element width.
-fn permute_mask(size: u32, op: u32) -> Option<[u8; 16]> {
+/// `bytes` is how much of the destination the form writes: 8 for the 64-bit forms, whose lanes
+/// come from the low half of each operand only.
+fn permute_mask(size: u32, op: u32, bytes: u32) -> Option<[u8; 16]> {
     let lane = 1u32 << size;
-    let lanes = 16 / lane;
+    let lanes = bytes / lane;
     let half = lanes / 2;
     let mut m = [0u8; 16];
     let mut put = |dst_lane: u32, src_lane: u32, from_b: bool| {
@@ -7756,23 +7758,21 @@ impl<'a> RegionEmitter<'a> {
                 }
             }
             Insn::VecPermute { q, size, op, rn, rm, rd } => {
-                let _ = q;
-                let mask = permute_mask(size, op)
+                let mask = permute_mask(size, op, if q { 16 } else { 8 })
                     .ok_or_else(|| format!("unsupported permute {op:05b} at 0x{addr:x}"))?;
                 self.shuffle(NVEC0 + rn, NVEC0 + rm, mask);
                 self.setv(rd);
             }
             Insn::VecExt { q, imm4, rn, rm, rd } => {
+                let bytes = if q { 16 } else { 8 };
                 let mut mask = [0u8; 16];
-                for i in 0..16u32 {
+                for i in 0..bytes {
                     let src = imm4 + i;
-                    mask[i as usize] = if src < 16 { src as u8 } else { (16 + src - 16) as u8 };
+                    // The 64-bit form takes its bytes from the 8-byte operands back to back, so a
+                    // source past the first one lives at lane 8 further along.
+                    mask[i as usize] = if q || src < 8 { src as u8 } else { (src + 8) as u8 };
                 }
                 self.shuffle(NVEC0 + rn, NVEC0 + rm, mask);
-                if !q {
-                    self.f.v128c(low_half_mask());
-                    self.f.simd(simd::V128_AND);
-                }
                 self.setv(rd);
             }
             Insn::VecTbl { q, tbx, len, rn, rm, rd } => {

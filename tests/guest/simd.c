@@ -371,6 +371,20 @@ static void setup(void) {
     X(movi_2s, "movi 2s #0x12", "movi v2.2s, #0x12")                                            \
     X(mvni_2s, "mvni 2s #0x12", "mvni v2.2s, #0x12")                                            \
     X(movi_2d, "movi 2d #ff00ff00ff00ff00", "movi v2.2d, #0xff00ff00ff00ff00")                  \
+    X(movi_4h, "movi 4h #0xbf", "movi v2.4h, #0xbf")                                           \
+    X(movi_4h_lsl, "movi 4h #0xbf, lsl 8", "movi v2.4h, #0xbf, lsl #8")                        \
+    X(bic_4h_lsl8, "bic 4h #0xff, lsl 8", "mov v2.16b, v3.16b\n bic v2.4h, #0xff, lsl #8")     \
+    X(orr_4h_20, "orr 4h #0x20", "mov v2.16b, v3.16b\n orr v2.4h, #0x20")                      \
+    X(bic_8h_lsl8, "bic 8h #0xff, lsl 8", "mov v2.16b, v3.16b\n bic v2.8h, #0xff, lsl #8")     \
+    X(orr_8h_20, "orr 8h #0x20", "mov v2.16b, v3.16b\n orr v2.8h, #0x20")                      \
+    /* The lowercase idiom bun hashes a header name with, instruction for instruction. */      \
+    /* The lowercase-and-scramble bun hashes a header name with, instruction for instruction.  \
+     * The key arrives in v1 and the four bytes it keeps end up in w9. */                      \
+    X(lower_idiom, "lowercase idiom",                                                          \
+      "ldr q1, [%0]\n movi v2.4h, #0x1a\n"                                                     \
+      " .inst 0x0f0587e0\n .inst 0x0e608420\n .inst 0x2f07b7e0\n .inst 0x2e603440\n"           \
+      " .inst 0x0f019402\n .inst 0x2e611c40\n .inst 0x2e003001\n .inst 0x0e412800\n"           \
+      " .inst 0x0e001800\n .inst 0x1e260009\n str w9, [%2]\n ldr s2, [%2]\n dup v2.4s, v2.s[0]")\
     X(bic_2s, "bic 2s #0x0f", "mov v2.16b, v3.16b\n bic v2.2s, #0x0f")                         \
     X(orr_4s, "orr 4s #0x0f", "mov v2.16b, v3.16b\n orr v2.4s, #0x0f")                         \
     X(rev16_16b, "rev16 16b", "rev16 v2.16b, v0.16b")                                           \
@@ -597,6 +611,13 @@ static void setup(void) {
     X(ins_b_el, "ins b[6], b[1]", "mov v2.16b, v0.16b\n ins v2.b[6], v3.b[1]")                  \
     X(ins_s_gpr, "ins s[1], w9", "mov v2.16b, v0.16b\n ldr w9, [%1]\n ins v2.s[1], w9")         \
     X(ins_b_gpr, "ins b[2], w9", "mov v2.16b, v0.16b\n ldr w9, [%1, #4]\n ins v2.b[2], w9")     \
+    X(ext_8b_6, "ext 8b #6", "ext v2.8b, v0.8b, v1.8b, #6")                                     \
+    X(ext_8b_6_self, "ext 8b #6, one register", "ext v2.8b, v0.8b, v0.8b, #6")                  \
+    X(ext_16b_6_self, "ext 16b #6, one register", "ext v2.16b, v0.16b, v0.16b, #6")             \
+    X(trn1_4h, "trn1 4h", "trn1 v2.4h, v0.4h, v1.4h")                                           \
+    X(trn1_4h_self, "trn1 4h, one source twice", "trn1 v2.4h, v0.4h, v0.4h")                    \
+    X(uzp1_8b, "uzp1 8b", "uzp1 v2.8b, v0.8b, v1.8b")                                           \
+    X(uzp1_8b_self, "uzp1 8b, one register", "uzp1 v2.8b, v0.8b, v0.8b")                        \
     X(ext_5, "ext 16b #5", "ext v2.16b, v0.16b, v1.16b, #5")                                    \
     X(ext_11, "ext 16b #11", "ext v2.16b, v0.16b, v1.16b, #11")                                 \
     X(zip1_16b, "zip1 16b", "zip1 v2.16b, v0.16b, v1.16b")                                      \
