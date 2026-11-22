@@ -39,6 +39,71 @@ export const EFAULT = 14;
 const roundUp = (x, a) => Math.ceil(x / a) * a;
 const pageOf = (addr) => Math.floor(Number(addr) / PAGE);
 
+/// The loadable segments of a file, which is what says where a mapping's addresses come from, and
+/// the offset the image's own addresses count from. Read once per file: a program maps its
+/// libraries and addons in segments, and every one of them asks the same question.
+const elfLoads = new Map();
+
+function loadSegments(host) {
+  if (elfLoads.has(host)) return elfLoads.get(host);
+  let found = null;
+  try {
+    const fd = fs.openSync(host, "r");
+    try {
+      const header = Buffer.alloc(64);
+      fs.readSync(fd, header, 0, 64, 0);
+      if (header.readUInt32BE(0) === 0x7f454c46) {
+        const phoff = Number(header.readBigUInt64LE(0x20));
+        const size = header.readUInt16LE(0x36);
+        const count = header.readUInt16LE(0x38);
+        const table = Buffer.alloc(size * count);
+        fs.readSync(fd, table, 0, table.length, phoff);
+        const segments = [];
+        let loadOffset = Infinity;
+        for (let i = 0; i < count; i++) {
+          const at = i * size;
+          if (table.readUInt32LE(at) !== 1) continue;
+          const off = Number(table.readBigUInt64LE(at + 8));
+          const vaddr = Number(table.readBigUInt64LE(at + 16));
+          const filesz = Number(table.readBigUInt64LE(at + 32));
+          segments.push({ off, vaddr, end: off + filesz });
+          loadOffset = Math.min(loadOffset, vaddr - (vaddr % PAGE));
+        }
+        if (segments.length) found = { segments, loadOffset };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    found = null;
+  }
+  elfLoads.set(host, found);
+  return found;
+}
+
+/// The base a mapping's addresses are relative to: the address of the offset the image counts its
+/// own addresses from. A segment may be linked with its file offset and its address a whole page
+/// range apart - an addon whose executable segment sits 64 KiB into the file is one - so the
+/// mapping's offset names the segment, and the segment says how far its addresses are from it.
+function baseOf(host, lo, off) {
+  const aligned = off - (off % PAGE);
+  const elf = loadSegments(host);
+  // Two segments can cover one page of the file, because the segment before a page-aligned one
+  // ends inside it: the page belongs to the segment that starts latest, which is the one being
+  // mapped.
+  let segment = null;
+  let start = -1;
+  for (const s of elf ? elf.segments : []) {
+    const first = s.off - (s.off % PAGE);
+    if (off < first || off >= s.end || first < start) continue;
+    segment = s;
+    start = first;
+  }
+  if (!segment) return lo - aligned;
+  const vaddr = segment.vaddr + (off - segment.off);
+  return lo - (vaddr - (vaddr % PAGE)) + elf.loadOffset;
+}
+
 export class AddressSpace {
   constructor(memories, map) {
     /// The guest's memories, low chunk first. The first also holds the engine's own state, which is
@@ -190,7 +255,7 @@ export class AddressSpace {
   noteImage(lo, hi, host, off) {
     // Segments of one image overlap, because a later segment is mapped over part of the range an
     // earlier one claimed. Both stay, and `imageOf` takes the nearest one below the address.
-    this.images.push({ lo, hi, host, base: lo - (off & ~(PAGE - 1)) });
+    this.images.push({ lo, hi, host, base: baseOf(host, lo, off), off });
   }
 
   /// The image a guest address belongs to, if it belongs to one.
@@ -459,7 +524,10 @@ export class AddressSpace {
   /// shows. A page past the end of the file, or one whose file is gone, reads as zeros either way.
   imageBytes(image, at) {
     if (!image || !image.host) return null;
-    const off = at - image.base;
+    // A mapping says where the file's bytes are, and an image noted from a translation says what
+    // its addresses are: for the second the two only agree when the segment's offset and its
+    // address are the same number.
+    const off = image.off === undefined ? at - image.base : image.off + (at - image.lo);
     if (off < 0) return null;
     try {
       const fd = fs.openSync(image.host, "r");

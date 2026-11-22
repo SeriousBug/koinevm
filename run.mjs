@@ -438,8 +438,29 @@ function makeImports(proc) {
       if (!fault) trap(kind, addr, at);
       if (process.env.KOINEVM_FAULT_BACKTRACE) {
         console.error(`fault ${fault.what} at 0x${BigInt.asUintN(64, addr).toString(16)}`);
+        const regs = new DataView(memory.buffer);
+        const line = [];
+        for (let r = 0; r < 33; r++) {
+          line.push(`x${r}=0x${regs.getBigUint64(r * 8, true).toString(16)}`);
+          if (line.length === 8) {
+            console.error(`  ${line.join(" ")}`);
+            line.length = 0;
+          }
+        }
+        if (line.length) console.error(`  ${line.join(" ")}`);
+        console.error(`  nzcv=0x${regs.getBigUint64(0x100, true).toString(16)}`);
+        const words = [];
+        for (let k = -4; k < 8; k++) {
+          const bytes = kernel.read(Number(at) + k * 4, 4);
+          words.push(bytes === null ? "?" : Number(bytes.readUInt32LE(0)).toString(16).padStart(8, "0"));
+        }
+        console.error(`  code ${words.join(" ")}`);
         console.error(backtrace());
-        for (const m of ranges) console.error(`  image ${m.host} base=0x${m.base.toString(16)}`);
+        for (const m of ranges) {
+          console.error(
+            `  image ${m.host} lo=0x${m.lo.toString(16)} hi=0x${m.hi.toString(16)} base=0x${m.base.toString(16)}`,
+          );
+        }
       }
       const f = new GuestFault(Number(kind), addr, at);
       Object.assign(f, fault);
