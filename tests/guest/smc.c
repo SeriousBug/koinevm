@@ -73,12 +73,13 @@ static void check(int ok, const char *what) {
 static volatile int seed = 1;
 
 /// Long enough to be a translation of its own, short enough to overwrite in one page, and reading
-/// something the compiler cannot fold away, so the call is a real one.
-__attribute__((noinline)) int patchme(void) {
+/// something the compiler cannot fold away, so the call is a real one. Page alignment keeps the
+/// caller's translation live when the callee's page is invalidated.
+__attribute__((noinline, aligned(4096))) int patchme(void) {
     return seed;
 }
 
-void run(unsigned long *sp) {
+__attribute__((aligned(4096))) void run(unsigned long *sp) {
     (void)sp;
     unsigned int *code = (unsigned int *)(unsigned long)patchme;
     unsigned long page = (unsigned long)patchme & ~(unsigned long)(PAGE - 1);
