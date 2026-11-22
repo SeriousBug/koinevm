@@ -367,6 +367,9 @@ function trace2(pc, sp) {
   console.log(`0x${(pc >>> 0).toString(16)} nzcv=0x${nzcv.toString(16)} sp=0x${BigInt.asUintN(64, sp).toString(16)} ${regs.join(" ")}`);
 }
 
+// KOINEVM_TRACE_SYSCALL_CHAIN=206,64 names the guest call chain that made those syscalls, which is
+// how a call into a library that ends in a syscall is traced back to the code that asked for it.
+const chain = new Set((process.env.KOINEVM_TRACE_SYSCALL_CHAIN || "").split(",").filter(Boolean).map(Number));
 // The three calls the guest makes into the host, bound to one process: a fork has its own memory
 // and its own kernel, and the same module bytes instantiated a second time.
 function makeImports(proc) {
@@ -384,6 +387,8 @@ function makeImports(proc) {
         const pc = Number(view.getBigUint64(0xf8 + 16, true));
         const args = [a0, a1, a2, a3, a4, a5].map((v) => `0x${BigInt(v).toString(16)}`).join(" ");
         console.error(`syscall ${nr} from ${where(pc)}: ${args}`);
+        // The pc is inside a library that the guest called, so the chain is what names the caller.
+        if (chain.has(Number(nr))) console.error(backtrace());
       }
       const mark = proc.usage.mark();
       const answer = kernel.call(nr, a0, a1, a2, a3, a4, a5);
