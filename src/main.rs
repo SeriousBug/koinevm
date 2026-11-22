@@ -427,7 +427,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 mem_pages: emit::DEFAULT_MEM_PAGES,
                 allow_undefined: true,
                 track_slots: false,
-                lazy: false,
+                // An `image` request is what `execve` builds, so it is a bootstrap like the one the
+                // run started from: a page request's own path does not read this.
+                lazy: true,
             };
             let mut rootfs: Option<String> = None;
             // Decoding an image's text costs more than translating one page of it, so the sites

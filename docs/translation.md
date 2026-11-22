@@ -30,6 +30,25 @@ On this machine, 2026-11-22, warm bootstrap cache, `bash tests/run.sh` at 148 pa
 The module an image needs at startup fell from 22.5 MB to a bootstrap for git and from 26.6 MB to
 6.8 MB for python3, which is what makes bun run at all.
 
+## What a process costs
+
+A hundred `/bin/true` runs from a guest shell, which is a fork and an exec each, measured on the
+same machine and the same host:
+
+| | 4 GiB of address space | 128 GiB, the default |
+|---|---:|---:|
+| whole image | 3.57 s | 32.3 s |
+| page by page | 3.67 s | 44.9 s |
+
+Two things come out of that. Page-by-page translation costs nothing per exec at 4 GiB, and about
+130 ms per exec at 128 GiB, where more pages are translated per process. But the address space is
+the bigger item by far, and it is not new: 290 ms of every exec is the 32 memories the default
+declares, which the whole-image path paid too.
+
+The bootstrap carries one byte of page table per 4 KiB guest page, so its cost follows the address
+space and nothing else: 1.7 ms at 4 GiB, 4.0 ms at 16, and 19-24 ms at 128, for a 49-instruction
+program either way.
+
 ## What the numbers say
 
 A run pays for the code it reaches, and a program that reaches little of a large image wins: git is
