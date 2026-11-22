@@ -7303,6 +7303,28 @@ impl<'a> RegionEmitter<'a> {
                     (true, 0b01111) => self.vec_across_fp(rn, rd, size & 1 == 1, size & 2 == 0),
                     // faddp: the lanes added.
                     (true, 0b01101) => self.vec_across_fp_add(rn, rd, size & 1 == 1),
+                    // saddlv/uaddlv: the lanes summed into one twice as wide, so the source widens
+                    // first, its two halves are added together, and the sum reduces at that width.
+                    (_, 0b00011) => {
+                        let (low, high, add) = match (size, u) {
+                            (0, false) => (simd::I16X8_EXTEND_LOW_I8X16_S, simd::I16X8_EXTEND_HIGH_I8X16_S, simd::I16X8_ADD),
+                            (0, true) => (simd::I16X8_EXTEND_LOW_I8X16_U, simd::I16X8_EXTEND_HIGH_I8X16_U, simd::I16X8_ADD),
+                            (1, false) => (simd::I32X4_EXTEND_LOW_I16X8_S, simd::I32X4_EXTEND_HIGH_I16X8_S, simd::I32X4_ADD),
+                            (1, true) => (simd::I32X4_EXTEND_LOW_I16X8_U, simd::I32X4_EXTEND_HIGH_I16X8_U, simd::I32X4_ADD),
+                            (2, false) => (simd::I64X2_EXTEND_LOW_I32X4_S, simd::I64X2_EXTEND_HIGH_I32X4_S, simd::I64X2_ADD),
+                            (2, true) => (simd::I64X2_EXTEND_LOW_I32X4_U, simd::I64X2_EXTEND_HIGH_I32X4_U, simd::I64X2_ADD),
+                            _ => return self.refuse(format!("add across lanes into 128-bit lanes at 0x{addr:x}")),
+                        };
+                        self.getv(rn);
+                        self.f.simd(low);
+                        self.f.ls(L_V0);
+                        self.getv(rn);
+                        self.f.simd(high);
+                        self.f.lg(L_V0);
+                        self.f.simd(add);
+                        self.setv(SCRATCH_V);
+                        self.vec_across(size + 1, add, SCRATCH_V, rd);
+                    }
                     _ => return self.refuse(format!("unsupported across-lane op {op:05b} u={u} at 0x{addr:x}")),
                 }
             }

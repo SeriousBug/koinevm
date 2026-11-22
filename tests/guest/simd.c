@@ -516,6 +516,15 @@ static void setup(void) {
     X(cmhs_2d, "cmhs 2d", "cmhs v2.2d, v0.2d, v1.2d")                                           \
     X(cmhi_16b, "cmhi 16b", "cmhi v2.16b, v0.16b, v1.16b")                                      \
     X(cmhi_4s, "cmhi 4s", "cmhi v2.4s, v0.4s, v1.4s")                                           \
+    /* The across-lane sums: every lane of the register added into one twice as wide. */        \
+    X(addv_8h, "addv 8h", "addv h2, v0.8h")                                                     \
+    X(addv_4s, "addv 4s", "addv s2, v0.4s")                                                     \
+    X(saddlv_8h, "saddlv 8h", "saddlv h2, v0.16b")                                              \
+    X(uaddlv_8h, "uaddlv 8h", "uaddlv h2, v0.16b")                                              \
+    X(saddlv_4s, "saddlv 4s", "saddlv s2, v0.8h")                                               \
+    X(uaddlv_4s, "uaddlv 4s", "uaddlv s2, v0.8h")                                               \
+    X(saddlv_2d, "saddlv 2d", "saddlv d2, v0.4s")                                               \
+    X(uaddlv_2d, "uaddlv 2d", "uaddlv d2, v0.4s")                                               \
     /* saddl/ssubl widen both sources, saddw/ssubw widen one into a destination that wide. */   \
     X(saddl_8h, "saddl 8h", "saddl v2.8h, v0.8b, v1.8b")                                        \
     X(saddl2_8h, "saddl2 8h", "saddl2 v2.8h, v0.16b, v1.16b")                                   \
