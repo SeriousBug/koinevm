@@ -77,11 +77,11 @@ const FPCR_RMODE_SHIFT: u32 = 22;
 const FPCR_FZ: u32 = 1 << 24;
 const FPCR_DN: u32 = 1 << 25;
 /// Where the trace writes the vector file, one 16-byte value per register.
-pub const SHADOW_V0: u64 = 0x600;
-/// The sixteen bytes an access that crosses from one memory into the next is copied through. The
+pub const SHADOW_V0: u64 = 0x600;/// The sixteen bytes an access that crosses from one memory into the next is copied through. The
 /// engine block ends at 0x1000 and nothing else lives above the vector shadow, so this costs no
 /// guest address: the page table says the page is unmapped.
 pub const SCRATCH: u64 = 0x800;
+
 
 pub const SHADOW: u64 = 0x0;
 pub const SHADOW_SP: u64 = SHADOW + 31 * 8;
@@ -1173,6 +1173,12 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
 
     m.imports.push(Import { module: "env".into(), name: "syscall".into(), ty: ty_syscall });
     m.imports.push(Import { module: "env".into(), name: "trap".into(), ty: ty_trap });
+    // `clock_gettime` reaches the host here rather than through the syscall path, which costs a
+    // program with a clock in it two microseconds of every timeline: the id and the `timespec` in
+    // the first chunk, and the answer is a kernel's errno.
+    let ty_clock = m.ty(vec![I32, I32], vec![I32]);
+    let clock = m.n_imports();
+    m.imports.push(Import { module: "env".into(), name: "clock".into(), ty: ty_clock });
     m.globals.push((I32, true, 0));
     let ty_poll = m.ty(vec![], vec![I32]);
     let poll = m.n_imports();
@@ -1250,6 +1256,7 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
     let ids = Ids {
         syscall: 0,
         trap: 1,
+        clock,
         trace: trace_idx,
         umulh: umulh_id,
         smulh: smulh_id,
@@ -1506,6 +1513,8 @@ struct Layout {
 struct Ids {
     syscall: u32,
     trap: u32,
+    /// `clock_gettime`, which a program with a clock in it calls millions of times.
+    clock: u32,
     /// Present only with --trace; called before every guest instruction.
     trace: Option<u32>,
     umulh: u32,
@@ -3365,6 +3374,53 @@ impl<'a> RegionEmitter<'a> {
         self.open -= 1;
     }
 
+    /// `clock_gettime`, answered without the syscall path. That path costs two microseconds, and
+    /// every program with a clock in it - node reads one per event-loop turn - pays it millions of
+    /// times. Here the guest names the id and the `timespec` it wants filled, both in the first
+    /// chunk, and the host writes the two words: the block after the `svc` is one this region
+    /// already holds, so a clock read does not even leave the module. An id or an address the fast
+    /// path does not cover falls through to the call, which is where a real errno comes from.
+    fn svc_clock(&mut self, addr: u64) {
+        if self.ids.clock == 0 {
+            return;
+        }
+        self.f.lg(8);
+        self.f.i64c(113);
+        self.f.op(I64_EQ);
+        self.f.lg(1);
+        self.f.i64c(32);
+        self.f.op(I64_SHR_U);
+        self.f.i64c(0);
+        self.f.op(I64_EQ);
+        self.f.op(I32_AND);
+        // The `timespec` is sixteen bytes, so both of the pages it touches have to be writable: the
+        // test is the one every guest store makes, and the host writes the words rather than the
+        // guest because a pointer it could not write is a fault the kernel reports, not a trap.
+        self.pte_byte(1, 0);
+        self.pte_byte(1, 15);
+        self.f.op(I32_AND);
+        self.f.i32c(pte::STORE as i32);
+        self.f.op(I32_AND);
+        self.f.i32c(pte::STORE as i32);
+        self.f.op(I32_EQ);
+        self.f.op(I32_AND);
+        self.open_if();
+        self.f.lg(0);
+        self.f.wrap_i64();
+        self.f.lg(1);
+        self.f.wrap_i64();
+        self.f.call(self.ids.clock);
+        self.f.ls(L_TI);
+        self.f.lg(L_TI);
+        self.f.op(I32_EQZ);
+        self.open_if();
+        self.f.i64c(0);
+        self.f.ls(0);
+        self.emit_jump(addr + 4);
+        self.close_if();
+        self.close_if();
+    }
+
     /// Give the host a chance to take the CPU back. Only a backward branch can be reached; the jump
     /// target it names is where the host resumes, and it is a block start because a branch is where
     /// the control flow graph splits. Leaving by returning a pc is the same exit a syscall takes, so
@@ -3478,6 +3534,7 @@ impl<'a> RegionEmitter<'a> {
                 self.exits.syscall += 1;
                 self.f.mark();
                 self.handed.insert(addr + 4);
+                self.svc_clock(addr);
                 // The host side reports which instruction called it, which is how a failing
                 // syscall is traced back to the guest code that asked for it.
                 self.f.i32c(SHADOW_PC as i32);

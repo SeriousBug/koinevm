@@ -3,6 +3,7 @@
 // program that sizes itself by what the machine says sees the machine it is really running on.
 
 import path from "node:path";
+import { availableParallelism } from "node:os";
 
 const PAGE = 4096;
 /// The stack the translator laid out at the top of the first memory, and how much of it is reserved.
@@ -279,32 +280,47 @@ function smaps(kernel) {
   return out.length ? `${out.join("\n")}\n` : "";
 }
 
+/// How many CPUs the machine says it has. A program sizes its worker pools from this, so it is the
+/// host's own count unless `KOINEVM_CPUS` says otherwise: guest threads are scheduled by this host
+/// one at a time, and reporting one where the machine has sixteen changes what a program builds as
+/// much as reporting sixteen where one thing runs.
+export const cpuCount = (() => {
+  const said = Number(process.env.KOINEVM_CPUS);
+  return Number.isFinite(said) && said >= 1 ? Math.floor(said) : (availableParallelism?.() ?? 1);
+})();
+
 function cpuinfo() {
-  return [
-    "processor\t: 0",
-    "BogoMIPS\t: 100.00",
-    `Features\t: ${FEATURES}`,
-    "CPU implementer\t: 0x61",
-    "CPU architecture: 8",
-    "CPU variant\t: 0x0",
-    "CPU part\t: 0x000",
-    "CPU revision\t: 0",
-    "",
-    "model name\t: aarch64 (koinevm)",
-    "",
-  ].join("\n");
+  const one = (i) =>
+    [
+      `processor\t: ${i}`,
+      "BogoMIPS\t: 100.00",
+      `Features\t: ${FEATURES}`,
+      "CPU implementer\t: 0x61",
+      "CPU architecture: 8",
+      "CPU variant\t: 0x0",
+      "CPU part\t: 0x000",
+      "CPU revision\t: 0",
+      "",
+      "model name\t: aarch64 (koinevm)",
+      "",
+    ].join("\n");
+  const list = [];
+  for (let i = 0; i < cpuCount; i++) list.push(one(i));
+  return list.join("\n");
 }
 
-/// One CPU, because that is what `sched_getaffinity` answers and what runs guest code at a time:
-/// the counters are the machine's own CPU time in hundredths of a second.
+/// The counters are the machine's own CPU time in hundredths of a second, and there is one row per
+/// CPU the machine says it has: a program that sums the rows divides by the count it was given.
 function statCPU(kernel) {
   const ticks = (ns) => Number(ns / 10_000_000n);
   const user = ticks(kernel.usage.user);
   const sys = ticks(kernel.usage.sys);
   const idle = Math.round(process.uptime() * 100);
+  const per = [];
+  for (let i = 0; i < cpuCount; i++) per.push(`cpu${i} ${user} 0 ${sys} ${idle} 0 0 0 0 0 0`);
   return [
     `cpu  ${user} 0 ${sys} ${idle} 0 0 0 0 0 0`,
-    `cpu0 ${user} 0 ${sys} ${idle} 0 0 0 0 0 0`,
+    ...per,
     "intr 0",
     "ctxt 0",
     `btime ${Math.round(Date.now() / 1000 - process.uptime())}`,

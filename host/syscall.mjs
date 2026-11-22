@@ -8,8 +8,9 @@ import { randomFillSync } from "node:crypto";
 import fs from "node:fs";
 import { AddressSpace, CHUNK, EFAULT, ENOMEM, EINVAL } from "./addressspace.mjs";
 import { Files, AT_FDCWD, ENOENT, WOULD_BLOCK, O_WRONLY, O_RDWR, terminal } from "./files.mjs";
-import { procEntries, procFile, procLink } from "./proc.mjs";
+import { cpuCount, procEntries, procFile, procLink } from "./proc.mjs";
 import { syscallName } from "./syscall-names.mjs";
+
 import { Usage, rusageBytes, tmsBytes } from "./usage.mjs";
 import {
   Net,
@@ -2020,9 +2021,11 @@ export class Kernel {
     });
 
     this.on(113, (k, clock, ts) => {
-      // The guest has no vdso, so this is the only clock it has, and it has to be the host's own:
-      // a signature and a certificate are judged against it. The monotonic clocks count from a
-      // fixed point instead, because a program that measures an interval wants an interval.
+      // The fast path the emitter carries answers this without arriving here: what reaches this is a
+      // clock id it does not cover, and the answer has to be the same one it would have given. The
+      // guest has no vdso, so this is the only clock it has, and it has to be the host's own: a
+      // signature and a certificate are judged against it. The monotonic clocks count from a fixed
+      // point instead, because a program that measures an interval wants an interval.
       const id = Number(clock) & 7;
       const ns = id === 0 || id === 5 ? BigInt(Date.now()) * 1_000_000n : BigInt(Math.round(performance.now() * 1e6));
       if (!k.put64(ts, ns / 1_000_000_000n) || !k.put64(ts + 8n, ns % 1_000_000_000n)) {
@@ -2141,9 +2144,11 @@ export class Kernel {
     });
 
     this.on(123, (k, pid, size, mask) => {
+      // The mask a kernel reports for a process that may run anywhere: one bit per CPU the machine
+      // says it has, which is the count `/proc/cpuinfo` and `/proc/stat` give as well.
       const n = Math.min(Number(size), 128);
       const bytes = Buffer.alloc(n);
-      bytes[0] = 1; // one CPU
+      for (let cpu = 0; cpu < cpuCount && cpu < n * 8; cpu++) bytes[cpu >> 3] |= 1 << (cpu & 7);
       if (!k.put(mask, bytes)) return k.fail(EFAULT);
       return [BigInt(n), 0];
     });

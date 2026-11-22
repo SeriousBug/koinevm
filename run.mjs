@@ -408,6 +408,30 @@ function makeImports(proc) {
       proc.usage.charge(mark);
       return answer;
     },
+    // `clock_gettime`, on the path a program that reads a clock takes millions of times. Nothing
+    // here allocates: the two words go straight into the guest's `timespec`, and the answer is an
+    // errno the emitter can test. A clock this cannot fill, or a `timespec` the guest may not write,
+    // is -EFAULT and the syscall path answers it properly.
+    clock: (id, ts) => {
+      // A wasm i32 arrives signed, and a guest address in the top half of the first chunk is
+      // negative until it is not.
+      const at = ts >>> 0;
+      const clk = id & 7;
+      const ms = clk === 0 || clk === 5 ? Date.now() : performance.now();
+      const sec = Math.floor(ms / 1000);
+      let nsec = Math.round((ms - sec * 1000) * 1e6);
+      const view = proc.mach.view;
+      if (nsec >= 1e9) {
+        view.setUint32(at, (sec + 1) % 4294967296, true);
+        view.setUint32(at + 8, nsec - 1e9, true);
+      } else {
+        view.setUint32(at, sec % 4294967296, true);
+        view.setUint32(at + 8, nsec, true);
+      }
+      view.setUint32(at + 4, (sec - (sec % 4294967296)) / 4294967296, true);
+      view.setUint32(at + 12, 0, true);
+      return 0;
+    },
     trap: (kind, addr, at) => {
       enter(proc);
       const fault = faultOf(Number(kind));
