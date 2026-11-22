@@ -51,7 +51,7 @@ digest() {
 # differ only in a character the sanitizer folds still get two modules.
 name=$(basename "$prog" | tr -c 'A-Za-z0-9_.-' '_')
 key=$name-$(printf '%s\0' "$prog" "$@" "$env" "$limit" | digest | cut -c1-32)
-key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}${KOINEVM_TRACK_SLOTS:+_slots}${KOINEVM_FAULT_REPORTS:+_faultpc}
+key=$key${KOINEVM_TRACE:+_trace}${KOINEVM_TRACE_LOOPS:+_loops}${KOINEVM_TRACK_SLOTS:+_slots}${KOINEVM_FAULT_REPORTS:+_faultpc}${KOINEVM_TRACE_FROM:+_from}
 wasm="target/tmp/rootfs_$key.wasm"
 mkdir -p target/tmp
 
@@ -68,6 +68,8 @@ fi
 if [[ ! -f $wasm || -n ${KOINEVM_RETRANSLATE:-} ]]; then
     if ! ./target/release/koinevm translate "$rootfs$prog" -o "$wasm" --rootfs="$rootfs" \
             "${args[@]}" --env="$env" ${KOINEVM_TRACE:+--trace} ${KOINEVM_TRACE_LOOPS:+--trace-loops} \
+            ${KOINEVM_TRACE_FROM:+--trace-from=$KOINEVM_TRACE_FROM} \
+            ${KOINEVM_TRACE_TO:+--trace-to=$KOINEVM_TRACE_TO} \
             ${KOINEVM_TRACK_SLOTS:+--track-slots} \
             ${limit:+--mem-limit=$limit} \
             > "target/tmp/rootfs_$key.log" 2>&1; then

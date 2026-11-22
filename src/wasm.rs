@@ -328,7 +328,11 @@ pub mod simd {
     pub const I8X16_SHR_S: u32 = 0x6c;
     pub const I8X16_SHR_U: u32 = 0x6d;
     pub const I8X16_ADD: u32 = 0x6e;
+    pub const I8X16_ADD_SAT_S: u32 = 0x6f;
+    pub const I8X16_ADD_SAT_U: u32 = 0x70;
     pub const I8X16_SUB: u32 = 0x71;
+    pub const I8X16_SUB_SAT_S: u32 = 0x72;
+    pub const I8X16_SUB_SAT_U: u32 = 0x73;
     pub const I8X16_MIN_S: u32 = 0x76;
     pub const I8X16_MIN_U: u32 = 0x77;
     pub const I8X16_MAX_S: u32 = 0x78;
@@ -351,7 +355,11 @@ pub mod simd {
     pub const I16X8_SHR_S: u32 = 0x8c;
     pub const I16X8_SHR_U: u32 = 0x8d;
     pub const I16X8_ADD: u32 = 0x8e;
+    pub const I16X8_ADD_SAT_S: u32 = 0x8f;
+    pub const I16X8_ADD_SAT_U: u32 = 0x90;
     pub const I16X8_SUB: u32 = 0x91;
+    pub const I16X8_SUB_SAT_S: u32 = 0x92;
+    pub const I16X8_SUB_SAT_U: u32 = 0x93;
     pub const I16X8_MUL: u32 = 0x95;
     pub const I16X8_MIN_S: u32 = 0x96;
     pub const I16X8_MIN_U: u32 = 0x97;

@@ -412,6 +412,11 @@ function makeImports(proc) {
       enter(proc);
       const fault = faultOf(Number(kind));
       if (!fault) trap(kind, addr, at);
+      if (process.env.KOINEVM_FAULT_BACKTRACE) {
+        console.error(`fault ${fault.what} at 0x${BigInt.asUintN(64, addr).toString(16)}`);
+        console.error(backtrace());
+        for (const m of ranges) console.error(`  image ${m.host} base=0x${m.base.toString(16)}`);
+      }
       const f = new GuestFault(Number(kind), addr, at);
       Object.assign(f, fault);
       throw f;

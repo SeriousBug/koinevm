@@ -1828,13 +1828,18 @@ pub fn build_initial_stack(
     let argv = if argv.is_empty() { &default } else { argv };
 
     let execfn_addr = sb.bytes(&cstr(&argv[0]));
-    let mut env_addrs = Vec::new();
-    for e in envp {
-        env_addrs.push(sb.bytes(&cstr(e)));
+    // The strings go down, and the kernel copies each group from its last entry to its first, so
+    // ascending memory holds `argv[0]..argv[n], envp[0]..envp[m]` and not the reverse. A program
+    // reads the gap between two neighbours as the size of the block: libuv takes the whole argv
+    // area as `end of the last argv string - argv[0]`, and a reversed block answers that with a
+    // negative length.
+    let mut env_addrs = vec![0u64; envp.len()];
+    for (i, e) in envp.iter().enumerate().rev() {
+        env_addrs[i] = sb.bytes(&cstr(e));
     }
-    let mut argv_addrs = Vec::new();
-    for a in argv {
-        argv_addrs.push(sb.bytes(&cstr(a)));
+    let mut argv_addrs = vec![0u64; argv.len()];
+    for (i, a) in argv.iter().enumerate().rev() {
+        argv_addrs[i] = sb.bytes(&cstr(a));
     }
     let platform_addr = sb.bytes(b"aarch64\0");
     // A placeholder: the host fills these 16 bytes with fresh ones before it starts the guest,
@@ -6721,6 +6726,29 @@ impl<'a> RegionEmitter<'a> {
                         } else {
                             return self.refuse(format!("unsupported vector add at 0x{addr:x}"));
                         }
+                    }
+                    // sqadd/uqadd and sqsub/uqsub are the same two opcodes with the U bit choosing
+                    // signed or unsigned saturation. wasm saturates eight and sixteen bit lanes
+                    // only, and those are what a compiler emits for the wider ones.
+                    (_, _, 0b00001) | (_, _, 0b00101) => {
+                        let add = op == 0b00001;
+                        let o = match (size, u) {
+                            (0, false) if add => simd::I8X16_ADD_SAT_S,
+                            (0, true) if add => simd::I8X16_ADD_SAT_U,
+                            (1, false) if add => simd::I16X8_ADD_SAT_S,
+                            (1, true) if add => simd::I16X8_ADD_SAT_U,
+                            (0, false) => simd::I8X16_SUB_SAT_S,
+                            (0, true) => simd::I8X16_SUB_SAT_U,
+                            (1, false) => simd::I16X8_SUB_SAT_S,
+                            (1, true) => simd::I16X8_SUB_SAT_U,
+                            _ => {
+                                return self.refuse(format!(
+                                    "saturating {} of a lane wider than sixteen bits at 0x{addr:x}",
+                                    if add { "add" } else { "sub" }
+                                ));
+                            }
+                        };
+                        self.vec3(rn, rm, rd, o);
                     }
                     (true, _, 0b10000) => {
                         if let Some(o) = self.lanes_op(size, [simd::I8X16_SUB, simd::I16X8_SUB, simd::I32X4_SUB, simd::I64X2_SUB]) {
