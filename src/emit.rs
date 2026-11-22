@@ -1027,29 +1027,25 @@ fn emit_chunk_access(
     id
 }
 
-/// One access to a guest page, as a function of its own: the bound, the page's bits, then the
-/// access. A caller names an address the machine already checked, which is why the parameters are
-/// the address and, for a store, the value, and nothing else.
-fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan) -> u32 {
-    let id = m.add_func(ty);
-    let f = m.func_mut(id);
-    let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
-    let emit_trap = |f: &mut Func, kind: i32| {
-        f.i32c(kind);
-        f.lg(0);
-        // The pc a fault reports is the region's: the helper is shared by every site that names
-        // it, so there is no one instruction to report.
-        f.i32c(0);
-        f.call(1);
-        f.op(UNREACHABLE);
-    };
+/// A fault the access function raises: the kind, the address, and a pc of zero, because the
+/// function is shared by every site that names it and there is no one instruction to report.
+fn access_trap(f: &mut Func, kind: i32) {
+    f.i32c(kind);
+    f.lg(0);
+    f.i32c(0);
+    f.call(1);
+    f.op(UNREACHABLE);
+}
 
+/// The bound, the page's bits, and the access itself, against the first memory.
+fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan) {
+    let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
     f.lg(0);
     f.i64c((plan.mem_size - shape.width) as i64);
     f.op(I64_GT_U);
     f.op(IF);
     f.body.push(0x40);
-    emit_trap(f, trap::RANGE);
+    access_trap(f, trap::RANGE);
     f.end();
 
     // The page of the first byte, and of the last one when the access does not stay inside a page.
@@ -1078,7 +1074,7 @@ fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan) -> 
     f.op(I32_NE);
     f.op(IF);
     f.body.push(0x40);
-    emit_trap(f, if shape.store { trap::WRITE } else { trap::READ });
+    access_trap(f, if shape.store { trap::WRITE } else { trap::READ });
     f.end();
 
     f.lg(0);
@@ -1087,6 +1083,34 @@ fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan) -> 
         f.lg(1);
     }
     f.mem_at(0, shape.op as u8, shape.align, 0);
+}
+
+/// One access to a guest page, as a function of its own: the address, and the value of a store.
+/// An address space of more than one memory is answered here too, so the site that names this
+/// function is a call whatever the address space is.
+fn emit_access_fn(m: &mut Module, ty: u32, shape: &AccessShape, plan: &Plan, far: u32) -> u32 {
+    let id = m.add_func(ty);
+    let f = m.func_mut(id);
+    if far != 0 {
+        f.lg(0);
+        f.i64c(32);
+        f.op(I64_SHR_U);
+        f.wrap_i64();
+        f.op(I32_EQZ);
+        f.op(IF);
+        f.body.push(if shape.store { 0x40 } else { shape.value });
+    }
+    near_access(f, shape, plan);
+    if far != 0 {
+        f.op(ELSE);
+        f.lg(0);
+        if shape.store {
+            f.lg(1);
+        }
+        f.i32c(0);
+        f.call(far);
+        f.end();
+    }
     id
 }
 
@@ -1167,7 +1191,7 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         }
     }
     let mut access = [0u32; N_ACCESS];
-    if plan.chunks == 1 && !import_helpers {
+    if !import_helpers {
         for acc in ACCESS_SHAPES {
             let shape = acc.shape();
             if shape.vector {
@@ -1178,7 +1202,7 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
             } else {
                 m.ty(vec![I64], vec![shape.value])
             };
-            access[acc.index()] = emit_access_fn(m, ty, &shape, plan);
+            access[acc.index()] = emit_access_fn(m, ty, &shape, plan, chunks[acc.index()]);
         }
     }
     let ids = Ids {
