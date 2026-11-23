@@ -3552,6 +3552,8 @@ struct RegionEmitter<'a> {
     ret_pc: Option<u64>,
     /// Where each block's accesses sit in the trail.
     spans: Vec<(usize, usize)>,
+    /// Whether the body emitted reads the FPCR, which is when its entry has to load it.
+    fpcr_read: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3585,6 +3587,7 @@ impl<'a> RegionEmitter<'a> {
             narrow: false,
             ret_pc: None,
             spans: Vec::new(),
+            fpcr_read: false,
         }
     }
 
@@ -3626,11 +3629,10 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(UNREACHABLE);
         self.f.end();
 
-        // Every region starts from the shadow's FPCR, not from whatever a region that ran before
-        // it left in the global.
-        self.f.i32c(SHADOW_FPCR as i32);
-        self.f.mem(I32_LOAD, 2, 0);
-        self.f.gs(G_FPCR);
+        // Where a region that reads the FPCR starts from the shadow, rather than from whatever a
+        // region that ran before it left in the global. The code goes in once the body is emitted,
+        // and only when the body reads it: most regions never do.
+        let fpcr_at = self.f.body.len();
 
         self.bytes.prologue += self.f.body.len() - prologue_at;
         let structure_at = self.f.body.len();
@@ -3651,6 +3653,15 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.end();
         self.f.op(UNREACHABLE);
+        if self.fpcr_read {
+            let mut load = Func::new(self.ids.ty_region);
+            load.i32c(SHADOW_FPCR as i32);
+            load.mem(I32_LOAD, 2, 0);
+            load.gs(G_FPCR);
+            let n = load.body.len();
+            self.f.body.splice(fpcr_at..fpcr_at, load.body);
+            self.bytes.prologue += n;
+        }
         if self.bytes.report {
             self.report_traffic();
         }
@@ -4649,6 +4660,7 @@ impl<'a> RegionEmitter<'a> {
     /// RMode, numbered the way the architecture numbers it: 0 nearest, 1 towards +inf, 2 towards
     /// -inf, 3 towards zero.
     fn fpcr_rmode(&mut self) {
+        self.fpcr_read = true;
         self.f.gg(G_FPCR);
         self.f.i32c(FPCR_RMODE_SHIFT as i32);
         self.f.op(I32_SHR_U);
@@ -4658,6 +4670,7 @@ impl<'a> RegionEmitter<'a> {
 
     /// Whether the FPCR holds any of `mask`'s bits.
     fn fpcr_flag(&mut self, mask: u32) {
+        self.fpcr_read = true;
         self.f.gg(G_FPCR);
         self.f.i32c(mask as i32);
         self.f.op(I32_AND);
