@@ -22,6 +22,13 @@ import { CHUNK, PTE } from "./addressspace.mjs";
 import { Usage, rusageBytes } from "./usage.mjs";
 import { SIGFRAME, SA_ONSTACK, SA_SIGINFO, SA_RESTORER, SI_USER, SS_DISABLE } from "./syscall.mjs";
 
+// The switches the scheduler reads, once: `process.env.X` is a native getter, and the scheduler
+// reads one on every entry into the guest.
+const TRACE_STEPS = Boolean(process.env.KOINEVM_TRACE_STEPS);
+const TRACE_PROCESSES = Boolean(process.env.KOINEVM_TRACE_PROCESSES);
+const NO_WAIT_VFORK = Boolean(process.env.KOINEVM_NO_WAIT_VFORK);
+const WATCHDOG_MS = process.env.KOINEVM_WATCHDOG ? Number(process.env.KOINEVM_WATCHDOG) * 1000 : 0;
+
 const SHADOW = 0x0;
 /// Where the engine's own control block ends, above the register shadow and the trace ring.
 const ENGINE_HI = 0x1000;
@@ -117,7 +124,7 @@ export class Session {
       sigblock: 0n,
       /// A thread's own CPU time, which `RUSAGE_THREAD` asks for. The process's is the sum, since
       /// only one thread runs at a time here.
-      usage: { user: 0n, sys: 0n },
+      usage: { user: 0, sys: 0 },
     };
   }
 
@@ -219,7 +226,7 @@ export class Session {
 
   /// Run until the process that started the session exits.
   async run() {
-    const after = process.env.KOINEVM_WATCHDOG ? Number(process.env.KOINEVM_WATCHDOG) * 1000 : 0;
+    const after = WATCHDOG_MS;
     const startedAt = Date.now();
     for (;;) {
       if (this.root.state === "exited") return this.root.signal ? 128 + this.root.signal : this.root.code;
@@ -299,8 +306,8 @@ export class Session {
   async step(proc, thread) {
     this.switchTo(proc, thread);
     proc.usage.thread = thread.usage;
-    if (process.env.KOINEVM_TRACE_STEPS) {
-      const v = new DataView(proc.memory.buffer);
+    if (TRACE_STEPS) {
+      const v = proc.mach.view;
       console.error(
         `step: ${proc.pid}/${thread.tid} entry=${thread.entry} pc=0x${v.getBigUint64(SHADOW_PC, true).toString(16)}` +
           ` resume=0x${v.getBigUint64(SHADOW_RESUME, true).toString(16)} x0=0x${v.getBigUint64(0, true).toString(16)}`,
@@ -461,7 +468,7 @@ export class Session {
   /// made it, and the process ends the way a kernel ends one whose page fault it cannot answer:
   /// with the signal, which is what its parent's wait status reports.
   faulted(proc, thread, fault) {
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       const img = proc.kernel.space.imageOf(fault.at);
       const where = img
         ? `${img.host.split("/").pop()}+0x${(fault.at - img.base).toString(16)}`
@@ -470,7 +477,7 @@ export class Session {
         `fault: ${proc.pid} ${fault.what} at 0x${fault.addr.toString(16)} from 0x${fault.at.toString(16)} (${where})`,
       );
     }
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       const view = new DataView(proc.memory.buffer);
       const sp = view.getBigUint64(0xf8, true);
       const words = [];
@@ -578,7 +585,7 @@ export class Session {
     view.setBigUint64(0x108, BigInt(handler), true);
     const bit = 1n << BigInt(entry.sig - 1);
     kernel.sigblock = BigInt.asUintN(64, kernel.sigblock | BigInt.asUintN(64, act.mask) | bit);
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(`signal: ${proc.pid} runs the handler for ${entry.sig} at 0x${handler.toString(16)}`);
     }
     return true;
@@ -732,8 +739,10 @@ export class Session {
   /// is the one the syscall stored, not the block the run went out through, and it is a block start
   /// because a syscall ends the block it is in.
   resume(proc, thread, value) {
-    const view = new DataView(proc.memory.buffer);
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    // The instance's own view of its control block: a DataView is an allocation, and this is the
+    // path a syscall that gave the CPU back comes back through.
+    const view = proc.mach.view;
+    if (TRACE_PROCESSES) {
       console.error(
         `resume: ${proc.pid} x0=${value} at 0x${view.getBigUint64(SHADOW_RESUME, true).toString(16)}`,
       );
@@ -781,19 +790,19 @@ export class Session {
       parent.kernel.put32(request.ptid, child.pid);
     }
     this.processes.push(child);
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(
         `fork: ${parent.pid} -> ${child.pid} at 0x${from.getBigUint64(SHADOW_RESUME, true).toString(16)}` +
           ` sp=0x${from.getBigUint64(0xf8, true).toString(16)}`,
       );
     }
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(`fork: ${parent.pid} keeps ${this.describeFds(parent)}`);
     }
     const verdict = this.resume(parent, parentThread, child.pid);
     // vfork suspends the parent until the child execs or exits, and the child runs on the stack the
     // parent is using, so it must not get a turn while it is still inside the fork.
-    if (request.flags & CLONE_VFORK && !process.env.KOINEVM_NO_WAIT_VFORK) this.block(parentThread, child.pid);
+    if (request.flags & CLONE_VFORK && !NO_WAIT_VFORK) this.block(parentThread, child.pid);
     return verdict;
   }
 
@@ -823,7 +832,7 @@ export class Session {
     proc.threads.push(child);
     if (request.flags & CLONE_PARENT_SETTID && request.ptid) proc.kernel.put32(request.ptid, tid);
     if (request.flags & CLONE_CHILD_SETTID && request.ctid) proc.kernel.put32(request.ctid, tid);
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       const view = new DataView(proc.memory.buffer);
       const at = (a) => (a ? view.getUint32(a, true) : "none");
       console.error(
@@ -1075,7 +1084,7 @@ export class Session {
         if (!st.isFile()) return this.resume(proc, thread, -EACCES);
         fs.accessSync(at, fs.constants.X_OK);
       } catch (e) {
-        if (process.env.KOINEVM_TRACE_PROCESSES) console.error(`exec ${program}: ${e.code}`);
+        if (TRACE_PROCESSES) console.error(`exec ${program}: ${e.code}`);
         return this.resume(proc, thread, -(e.code === "ENOENT" ? ENOENT : EACCES));
       }
       const script = this.shebang(at);
@@ -1098,7 +1107,7 @@ export class Session {
       try {
         return await this.translator.image(host, argv, request.envp);
       } catch (e) {
-        if (process.env.KOINEVM_TRACE_PROCESSES) console.error(`exec ${program}: ${e.message}`);
+        if (TRACE_PROCESSES) console.error(`exec ${program}: ${e.message}`);
         return { ok: false, error: e.message };
       }
     });
@@ -1140,7 +1149,7 @@ export class Session {
     thread.state = "runnable";
     thread.regs.fill(0);
     thread.vecs.fill(0);
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(`exec: ${proc.pid} ${argv.map((a) => a.toString()).join(" ")} at 0x${meta.entry.toString(16)}`);
       for (const [fd, entry] of [...files.map].sort((a, b) => a[0] - b[0])) {
         const what = entry.kind === "pipe" ? `pipe ${entry.desc.id} ${entry.end}` : entry.host ?? entry.kind;
@@ -1174,7 +1183,7 @@ export class Session {
     thread.state = "blocked";
     thread.blockedOn = on;
     thread.waitingFor = waitingFor;
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       const what = this.reason(thread);
       console.error(`block: thread ${thread.tid} waits for ${what}`);
     }
@@ -1260,7 +1269,7 @@ export class Session {
       thread.state = "runnable";
       woken++;
     }
-    if (woken && process.env.KOINEVM_TRACE_PROCESSES) {
+    if (woken && TRACE_PROCESSES) {
       console.error(`futex wake 0x${addr.toString(16)}: ${woken} thread(s)`);
     }
     return woken;
@@ -1285,7 +1294,7 @@ export class Session {
         break;
       }
     }
-    if ((woken || moved) && process.env.KOINEVM_TRACE_PROCESSES) {
+    if ((woken || moved) && TRACE_PROCESSES) {
       console.error(`futex requeue 0x${addr.toString(16)} -> 0x${addr2.toString(16)}: ${woken} woken, ${moved} moved`);
     }
     return woken + moved;
@@ -1312,7 +1321,7 @@ export class Session {
     parent.usage.childUser += child.usage.user + child.usage.childUser;
     parent.usage.childSys += child.usage.sys + child.usage.childSys;
     child.reaped = true;
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       const view = new DataView(parent.memory.buffer);
       console.error(
         `reap: ${child.pid} code ${child.code}, status word at 0x${request.wstatus.toString(16)}` +
@@ -1337,7 +1346,7 @@ export class Session {
       proc.kernel.put32(thread.clearTid, 0);
       this.futexWake(proc, thread.clearTid, -1);
     }
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(
         `exit: thread ${thread.tid} of ${proc.pid} status ${thread.code} clearTid=0x${thread.clearTid.toString(16)}`,
       );
@@ -1355,7 +1364,7 @@ export class Session {
     proc.signal = signal & 0x7f;
     for (const t of proc.threads) t.state = "exited";
     proc.kernel.files.closeAll();
-    if (process.env.KOINEVM_TRACE_PROCESSES) {
+    if (TRACE_PROCESSES) {
       console.error(`exit: ${proc.pid} ${proc.signal ? `signal ${proc.signal}` : `status ${proc.code}`}`);
     }
     // The parent hears about the child that ended. Without this a program that never calls `wait4`

@@ -77,11 +77,11 @@ function stackTop(space) {
 }
 
 function utimeTicks(usage) {
-  return Number((usage.user + usage.childUser) / 10_000_000n);
+  return Math.floor((usage.user + usage.childUser) / 10_000_000);
 }
 
 function stimeTicks(usage) {
-  return Number((usage.sys + usage.childSys) / 10_000_000n);
+  return Math.floor((usage.sys + usage.childSys) / 10_000_000);
 }
 
 function threads() {
@@ -312,7 +312,7 @@ function cpuinfo() {
 /// The counters are the machine's own CPU time in hundredths of a second, and there is one row per
 /// CPU the machine says it has: a program that sums the rows divides by the count it was given.
 function statCPU(kernel) {
-  const ticks = (ns) => Number(ns / 10_000_000n);
+  const ticks = (ns) => Math.floor(ns / 10_000_000);
   const user = ticks(kernel.usage.user);
   const sys = ticks(kernel.usage.sys);
   const idle = Math.round(process.uptime() * 100);
