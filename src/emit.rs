@@ -3529,6 +3529,43 @@ impl Bytes {
     }
 }
 
+/// Whether the region holds a branch back to itself or before it, which is what makes it a loop
+/// rather than a run of blocks that ends in the dispatcher.
+fn loops(region: &Region) -> bool {
+    for block in &region.blocks {
+        for &(pc, ref insn) in block.insns.iter() {
+            let offset = match *insn {
+                Insn::B { offset } | Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } => offset,
+                Insn::Tbz { offset, .. } => offset,
+                _ => continue,
+            };
+            if ((pc as i64) + offset) as u64 <= pc {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// How many places the body of a region would leave wasm through, not counting the poll a backward
+/// branch gets: a poll is taken once in a thousand branches, and a call, a syscall or a branch out
+/// of the region is taken as often as the loop around it runs.
+fn hot_exits(region: &Region) -> usize {
+    let mut n = 0;
+    for block in &region.blocks {
+        let Some(&(pc, insn)) = block.insns.last() else { continue };
+        n += match insn {
+            Insn::Svc | Insn::Ret { .. } => 1,
+            Insn::Bl { offset } => usize::from(!region.index_of.contains_key(&(((pc as i64) + offset) as u64))),
+            Insn::B { offset } | Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+                usize::from(!region.index_of.contains_key(&(((pc as i64) + offset) as u64)))
+            }
+            _ => 0,
+        };
+    }
+    n
+}
+
 struct RegionEmitter<'a> {
     f: Func,
     region: &'a Region,
@@ -3554,6 +3591,9 @@ struct RegionEmitter<'a> {
     spans: Vec<(usize, usize)>,
     /// Whether the body emitted reads the FPCR, which is when its entry has to load it.
     fpcr_read: bool,
+    /// Where a body whose registers are its own locals writes them back before it leaves: the
+    /// offsets the body recorded, filled in once the last write to the file is known.
+    sync_outs: Vec<usize>,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3567,10 +3607,25 @@ impl<'a> RegionEmitter<'a> {
         next_cell: usize,
     ) -> Self {
         let mut f = Func::new(ids.ty_region);
-        f.locals = vec![
+        let mut scratch = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32,
         ];
-        f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY });
+        // Carrying the file in the function's own locals pays over a loop that repeats, and only
+        // there: the move costs one instruction per register it touches, twice, and the accesses it
+        // saves are worth it only if the loop comes round. A loop that leaves wasm on its way round
+        // does not pay either, because the move then happens each time the call, the syscall or the
+        // branch out is taken, which is as often as the loop runs.
+        let inline = if loops(region) && hot_exits(region) <= 1 { Some(1) } else { None };
+        if inline.is_some() {
+            let mut types: Vec<u8> = Vec::with_capacity(NR as usize + NVEC as usize + scratch.len());
+            types.extend(std::iter::repeat(I64).take(NR as usize));
+            types.extend(std::iter::repeat(V128).take(NVEC as usize));
+            types.append(&mut scratch);
+            f.locals = types;
+        } else {
+            f.locals = scratch;
+        }
+        f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY, inline });
         RegionEmitter {
             f,
             region,
@@ -3588,6 +3643,7 @@ impl<'a> RegionEmitter<'a> {
             ret_pc: None,
             spans: Vec::new(),
             fpcr_read: false,
+            sync_outs: Vec::new(),
         }
     }
 
@@ -3598,6 +3654,8 @@ impl<'a> RegionEmitter<'a> {
         if !self.region.maps.is_empty() {
             self.handed.extend(self.region.blocks.iter().map(|b| b.addr));
         }
+        // Where the file comes back from the globals, before the stack guard reads it.
+        let entry_at = self.f.body.len();
         let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
         self.f.lg(P_ENTRY);
@@ -3653,14 +3711,48 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.end();
         self.f.op(UNREACHABLE);
+        // Everything the body leaves on either side of itself goes in here, by descending offset:
+        // an insertion moves every offset above it, so the offsets still to be used have to be the
+        // ones below.
+        let mut splices: Vec<(usize, Vec<u8>)> = Vec::new();
         if self.fpcr_read {
             let mut load = Func::new(self.ids.ty_region);
             load.i32c(SHADOW_FPCR as i32);
             load.mem(I32_LOAD, 2, 0);
             load.gs(G_FPCR);
-            let n = load.body.len();
-            self.f.body.splice(fpcr_at..fpcr_at, load.body);
-            self.bytes.prologue += n;
+            self.bytes.prologue += load.body.len();
+            splices.push((fpcr_at, load.body));
+        }
+        // A region that carries the file in its own locals loads before its first block and writes
+        // back at every point the body recorded, which is each place it leaves through.
+        if let Some(r) = self.f.regs.filter(|r| r.inline.is_some()) {
+            let (reads, writes) = self.file_traffic();
+            let mut out = Func::new(self.ids.ty_region);
+            out.regs = self.f.regs;
+            for &i in &writes {
+                out.lg(i);
+                out.gs(r.first + i);
+            }
+            for &at in &self.sync_outs {
+                splices.push((at, out.body.clone()));
+            }
+            // A register the body writes anywhere is written back at every exit, including the
+            // exits a path reaches before it has written it: what that path has to write back is
+            // the value it came in with, so everything written is carried in as well as read.
+            let mut carried: BTreeSet<u32> = reads;
+            carried.extend(writes.iter().copied());
+            let mut load = Func::new(self.ids.ty_region);
+            load.regs = self.f.regs;
+            for &i in &carried {
+                load.gg(r.first + i);
+                load.ls(i);
+            }
+            self.bytes.prologue += load.body.len();
+            splices.push((entry_at, load.body));
+        }
+        splices.sort_by(|a, b| b.0.cmp(&a.0));
+        for (at, bytes) in splices {
+            self.f.body.splice(at..at, bytes);
         }
         if self.bytes.report {
             self.report_traffic();
@@ -3917,6 +4009,7 @@ impl<'a> RegionEmitter<'a> {
         self.emit_return_const(target);
         self.close_if();
 
+        self.sync_out();
         self.f.mark();
         self.f.lg(L_TI);
         self.f.i32c(BLOCK_MASK as i32);
@@ -3931,7 +4024,30 @@ impl<'a> RegionEmitter<'a> {
         self.links.push((cell, target));
     }
 
+    /// Which registers the body read and which it wrote, from the trail of accesses it left.
+    fn file_traffic(&self) -> (BTreeSet<u32>, BTreeSet<u32>) {
+        let mut reads = BTreeSet::new();
+        let mut writes = BTreeSet::new();
+        for &(k, r) in &self.f.trail {
+            match k {
+                0 => reads.insert(r),
+                1 => writes.insert(r),
+                _ => continue,
+            };
+        }
+        (reads, writes)
+    }
+
+    /// Where the file goes back to the module's globals, for a body that carries it in its own
+    /// locals: the instructions themselves are spliced in once every write to the file is known.
+    fn sync_out(&mut self) {
+        if self.f.regs.is_some_and(|r| r.inline.is_some()) {
+            self.sync_outs.push(self.f.body.len());
+        }
+    }
+
     fn emit_return_const(&mut self, target: u64) {
+        self.sync_out();
         self.f.mark();
         self.handed.insert(target);
         let at = self.f.body.len();
@@ -4011,6 +4127,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.gs(self.ids.poll_counter);
         self.f.call(self.ids.poll);
         self.open_if();
+        self.sync_out();
         self.f.i32c(SHADOW_RESUME as i32);
         self.f.lg(L_T0);
         self.f.mem(I64_STORE, 3, 0);
@@ -4025,6 +4142,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit_return_reg(&mut self, r: u32) {
+        self.sync_out();
         self.f.mark();
         let at = self.f.body.len();
         self.keep_budget();
@@ -4132,6 +4250,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.gs(self.ids.poll_counter);
         self.f.call(self.ids.poll);
         self.open_if();
+        self.sync_out();
         // The run stops here, and the host resumes at the target: a pc of zero is what says the
         // guest is not simply jumping there, and the resume address is where it goes either way.
         self.f.i32c(SHADOW_RESUME as i32);
@@ -4267,6 +4386,7 @@ impl<'a> RegionEmitter<'a> {
                 self.f.ls(L_T0);
                 self.f.lg(L_TI);
                 self.open_if();
+                self.sync_out();
                 // A region that returns a zero next pc is what stops the run loop, and the host
                 // resumes this process with x0 holding the syscall's answer.
                 self.f.i64c(0);

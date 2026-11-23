@@ -452,6 +452,11 @@ pub struct RegFile {
     pub first: u32,
     pub registers: u32,
     pub locals: u32,
+    /// Where the register file sits in the function's own locals, register `i` being local
+    /// `base + i`: a region that runs long enough per entry for the file to pay for the move
+    /// carries it in on the way in and out on the way out. `None` keeps it in the module's globals,
+    /// which is what a region that comes back to the dispatcher after a few instructions wants.
+    pub inline: Option<u32>,
 }
 
 pub struct Func {
@@ -491,9 +496,27 @@ impl Func {
     /// file answers differently from one without.
     fn slot(&self, i: u32, local: u8, global: u8) -> (u8, u32) {
         match self.regs {
-            Some(r) if i < r.registers => (global, r.first + i),
-            Some(r) => (local, i - r.locals),
-            None => (local, i),
+            Some(r) if i < r.registers => match r.inline {
+                Some(base) => (local, base + i),
+                None => (global, r.first + i),
+            },
+            _ => (local, self.scratch(i)),
+        }
+    }
+
+    /// The local a scratch index names: the entry parameter stays where the signature puts it, and
+    /// the scratch locals follow the register file when the file is one of them.
+    fn scratch(&self, i: u32) -> u32 {
+        match self.regs {
+            Some(r) => {
+                let at = i - r.locals;
+                if r.inline.is_some() && at > 0 {
+                    at + r.registers
+                } else {
+                    at
+                }
+            }
+            None => i,
         }
     }
     pub fn op(&mut self, o: u8) -> &mut Self {
@@ -535,9 +558,15 @@ impl Func {
         let at = self.body.len();
         self.idx(o, i);
         let n = self.body.len() - at;
-        if o == op::GLOBAL_GET {
-            self.reg_bytes += n;
+        let register = matches!(self.regs, Some(f) if r < f.registers);
+        if register {
             self.trail.push((0, r));
+            if o == op::GLOBAL_GET {
+                self.reg_bytes += n;
+            } else {
+                self.scratch_bytes += n;
+                self.count_local(i, n);
+            }
         } else {
             self.scratch_bytes += n;
             self.count_local(i, n);
@@ -563,9 +592,15 @@ impl Func {
         let at = self.body.len();
         self.idx(o, i);
         let n = self.body.len() - at;
-        if o == op::GLOBAL_SET {
-            self.reg_bytes += n;
+        let register = matches!(self.regs, Some(f) if r < f.registers);
+        if register {
             self.trail.push((1, r));
+            if o == op::GLOBAL_SET {
+                self.reg_bytes += n;
+            } else {
+                self.scratch_bytes += n;
+                self.count_local(i, n);
+            }
         } else {
             self.scratch_bytes += n;
             self.count_local(i, n);
@@ -602,8 +637,7 @@ impl Func {
     pub fn lt(&mut self, i: u32) -> &mut Self {
         let i = match self.regs {
             Some(r) if i < r.registers => panic!("a register global has no tee instruction"),
-            Some(r) => i - r.locals,
-            None => i,
+            _ => self.scratch(i),
         };
         let at = self.body.len();
         self.idx(op::LOCAL_TEE, i);
