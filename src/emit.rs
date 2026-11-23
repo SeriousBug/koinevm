@@ -56,6 +56,10 @@ pub const L_S0: u32 = L_F1 + 1;
 /// mutable global would have to be written through to memory every iteration. A region starts it
 /// from the thread's own `poll_counter` global and hands what it has left back when it returns.
 pub const L_POLL: u32 = L_S0 + 1;
+/// Where a `blr` looks its target up in the dispatch table: the table's base, its mask, and the slot
+/// the probe is at.
+pub const L_TA: u32 = L_POLL + 1;
+pub const L_TB: u32 = L_TA + 1;
 /// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
 /// global each. wasm passes parameters by value, so a region that carried them in its signature
 /// paid about 21 ns of shuffling at every call; as globals they cost a load or a store where they
@@ -3608,7 +3612,8 @@ impl<'a> RegionEmitter<'a> {
     ) -> Self {
         let mut f = Func::new(ids.ty_region);
         let mut scratch = vec![
-            I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32,
+            I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32, I32,
+            I32,
         ];
         // Carrying the file in the function's own locals pays over a loop that repeats, and only
         // there: the move costs one instruction per register it touches, twice, and the accesses it
@@ -4141,6 +4146,110 @@ impl<'a> RegionEmitter<'a> {
         self.bytes.control += self.f.body.len() - at;
     }
 
+    /// A `blr`, whose target a register names: no cell can be linked ahead of it, so the target is
+    /// looked up in the dispatch table here, the way the dispatcher does, and a slot the table holds
+    /// makes the call a tail call into that region rather than a return to the host and a dispatch
+    /// back in. A pc no slot names leaves wasm as it did. A `ret` gets no such lookup: every return
+    /// site would carry the probe, and that many more bytes cost a program that returns more than it
+    /// calls through a pointer.
+    fn emit_indirect_target(&mut self, r: u32) {
+        let at = self.f.body.len();
+        // The tag is the key of the pc plus one, which is never zero, so an empty slot reads zero.
+        self.f.lg(r);
+        self.f.i64c(2);
+        self.f.op(I64_SHR_U);
+        self.f.ls(L_T0);
+        self.f.lg(L_T0);
+        self.f.i64c(1);
+        self.f.op(I64_ADD);
+        self.f.ls(L_T1);
+        // The table moves when the host grows it, so where it is and how wide comes from the words
+        // the host writes, once for this branch rather than once a probe step.
+        self.f.i32c(TABLE_AT as i32);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.ls(L_TA);
+        self.f.i32c(TABLE_AT as i32 + 4);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.ls(L_TB);
+        self.f.lg(L_T0);
+        self.f.lg(L_TB);
+        self.f.op(I64_EXTEND_I32_U);
+        self.f.op(I64_AND);
+        self.f.wrap_i64();
+        self.f.i32c(TABLE_SLOT_SHIFT as i32);
+        self.f.op(I32_SHL);
+        self.f.lg(L_TA);
+        self.f.op(I32_ADD);
+        self.f.ls(L_TI);
+        self.f.block();
+        self.open += 1;
+        self.f.loop_();
+        self.open += 1;
+        self.f.lg(L_TI);
+        self.f.mem(I64_LOAD, 3, 8);
+        self.f.lg(L_T1);
+        self.f.op(I64_EQ);
+        // The tag says the slot is this pc's; the payload says a region is there. A slot a pc holds
+        // with no region yet is one the host still has to translate for it.
+        self.f.lg(L_TI);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.op(I32_EQZ);
+        self.f.op(I32_EQZ);
+        self.f.op(I32_AND);
+        self.open_if();
+        // The payload names the block to start at and the table slot to call, in one word.
+        self.f.lg(L_TI);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.ls(L_TB);
+        self.f.lg(L_TB);
+        self.f.i32c(BLOCK_MASK as i32);
+        self.f.op(I32_AND);
+        self.f.lg(L_TB);
+        self.f.i32c(BLOCK_BITS as i32);
+        self.f.op(I32_SHR_U);
+        self.f.i32c(1);
+        self.f.op(I32_SUB);
+        self.sync_out();
+        self.f.mark();
+        self.keep_budget();
+        self.f.return_call_indirect(self.ids.ty_region, 0);
+        self.close_if();
+        // An empty slot is a pc no block starts at, which the host translates and dispatches.
+        self.f.lg(L_TI);
+        self.f.mem(I64_LOAD, 3, 8);
+        self.f.op(I64_EQZ);
+        self.f.lg(L_TI);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.op(I32_EQZ);
+        self.f.op(I32_OR);
+        self.open_if();
+        // Out of the block around the probe: the `if` and the probe's own `loop` are the two
+        // labels inside it.
+        self.f.br(2);
+        self.close_if();
+        // The next slot of the probe, wrapping at the mask the way the dispatcher does.
+        self.f.lg(L_TI);
+        self.f.lg(L_TA);
+        self.f.op(I32_SUB);
+        self.f.i32c(TABLE_SLOT_SHIFT as i32);
+        self.f.op(I32_SHR_U);
+        self.f.i32c(1);
+        self.f.op(I32_ADD);
+        self.f.lg(L_TB);
+        self.f.op(I32_AND);
+        self.f.i32c(TABLE_SLOT_SHIFT as i32);
+        self.f.op(I32_SHL);
+        self.f.lg(L_TA);
+        self.f.op(I32_ADD);
+        self.f.ls(L_TI);
+        self.f.br(0);
+        self.f.end();
+        self.open -= 1;
+        self.f.end();
+        self.open -= 1;
+        self.bytes.exit += self.f.body.len() - at;
+    }
+
     fn emit_return_reg(&mut self, r: u32) {
         self.sync_out();
         self.f.mark();
@@ -4360,6 +4469,7 @@ impl<'a> RegionEmitter<'a> {
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
+                self.emit_indirect_target(rn);
                 self.emit_return_reg(rn);
             }
             Insn::Svc => {
