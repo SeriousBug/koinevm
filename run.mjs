@@ -510,6 +510,11 @@ if (!configured.ok) {
   console.error(`koinevm: translator did not start: ${configured.error}`);
   process.exit(1);
 }
+// The module the run starts from took the bottom of the arena with its cells and the top of it with
+// its maps, so a page translated later starts above one and below the other. A bootstrap module is
+// translated lazily and took neither, which makes this zero for every run there is today.
+translator.cellTail += (meta.links?.length ?? 0) * 4;
+translator.mapTail -= meta.maps ?? 0;
 
 const session = new Session({ translator, rootfs, makeImports });
 const root = session.spawn({ module, meta });

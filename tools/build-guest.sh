@@ -99,6 +99,11 @@ clang --target=aarch64-unknown-linux-gnu $CFLAGS_STATIC -fno-pic -nostdlib \
     -c tests/guest/poll.c -o tests/guest/poll.o
 python3 tools/minilink.py tests/guest/poll.o tests/guest/poll.elf _start
 
+echo "== guest: dispatch (a computed-goto loop, parked and resumed in the middle of it) =="
+clang --target=aarch64-unknown-linux-gnu $CFLAGS_STATIC -fno-pic -nostdlib \
+    -c tests/guest/dispatch.c -o tests/guest/dispatch.o
+python3 tools/minilink.py tests/guest/dispatch.o tests/guest/dispatch.elf _start
+
 echo "== guest: rusage (getrusage for the process, a thread and the children, and times) =="
 clang --target=aarch64-unknown-linux-gnu $CFLAGS_STATIC -fno-pic -nostdlib \
     -c tests/guest/rusage.c -o tests/guest/rusage.o

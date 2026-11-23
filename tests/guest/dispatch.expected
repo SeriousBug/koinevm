@@ -1,0 +1,18 @@
+ok   a dispatch loop walks the steps it is given
+ok   and lands on the value the same bytecode stepped by a switch lands on
+ok   a handler for a signal that has to arrive mid-loop
+ok   fork
+ok   fork
+ok   the signal was taken inside the dispatch loop
+ok   and the loop went on for the steps it had left
+ok   at the step the bytecode says
+ok   the child is reaped
+ok   and exited with zero
+ok   fork
+ok   fork
+ok   a loop of two million steps finishes while a child spins
+ok   and lands where the switch does, however often it was parked
+ok   the parent runs, so it can kill the spinner
+ok   the spinner is reaped
+ok   by the signal that ended it
+dispatch: all checks passed

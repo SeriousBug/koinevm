@@ -117,8 +117,8 @@ pub const ID_AA64ISAR0_VALUE: u64 = 0;
 //   0x00000000  control block: register shadow, trace ring
 //   0x00001000  soft page table, one byte per 4 KiB page (1 MiB, covers 4 GiB)
 //   0x00400000  images: non-PIE ET_EXEC link here, PIE and shared objects are placed here
-//   0x20000000  dispatch table arena (480 MiB)
-//   0x3e000000  static-call link cells (32 MiB, ending where `mmap` begins)
+//   0x20000000  dispatch table arena (256 MiB)
+//   0x30000000  static-call link cells and dispatch maps (256 MiB, ending where `mmap` begins)
 //   ...         heap grows up from the end of the images, mmap areas grow down from the stack
 //   mem_size - stack reserve - 4 KiB   stack, growing down
 /// One PTE byte per 4 KiB page.
@@ -164,9 +164,11 @@ pub const CAT_NAMES: [&str; 9] = [
     "page other",
 ];
 /// The conventions a module and this host share that are not visible in the module's own types: the
-/// shape of the import that carries a syscall, and what the entry points mean. A module from another
-/// build of the translator holds the older ones, and a cached one has to be refused rather than run.
-pub const ABI: u32 = 3;
+/// shape of the import that carries a syscall, what the entry points mean, and what a module's cells
+/// and maps take of the arena, which the host counts to keep two translations apart. A module from
+/// another build of the translator holds the older ones, and a cached one has to be refused rather
+/// than run.
+pub const ABI: u32 = 4;
 /// How far a slot index is shifted to get its address, which the dispatcher does in a wasm shift.
 pub const TABLE_SLOT_SHIFT: u32 = 4;
 /// Bits of the payload the block index takes, below the region. A region is emitted in pieces of at
@@ -181,7 +183,12 @@ pub const TABLE_MIN_SLOTS: u64 = 1 << 14;
 /// Static-call cells take the top of the old dispatch arena. Their payloads index the process's own
 /// wasm table, so the host allocates a fresh range for each module and never shares one between two
 /// modules in the same address space.
-pub const LINK_BASE: u64 = 0x3e00_0000;
+///
+/// What that range holds is kept for good: a runtime that writes its own code pages makes the
+/// translation of one stale, and the next translation of it takes a range of its own. The arena is
+/// what a run has across all of them, so it is sized like the code space of the runtimes that do
+/// this rather than like one program's text.
+pub const LINK_BASE: u64 = 0x3000_0000;
 pub const LINK_END: u64 = MMAP_BASE;
 /// The most the table may hold, below the link-cell arena.
 pub const TABLE_MAX_SLOTS: u64 = (LINK_BASE - TABLE_BASE) / TABLE_SLOT;
@@ -367,6 +374,8 @@ pub struct Output {
     /// The bytes of the arena the dispatch maps of this module took, which the host counts with the
     /// link cells so that no module translated later lands on them.
     pub maps: u64,
+    /// The bytes of the arena this module's link cells took, from the base the host named.
+    pub cells: u64,
     pub unsupported: Vec<(u64, String)>,
     /// Where the dynamic loader was placed, or zero when the program has none.
     pub interp_base: u64,
@@ -1515,16 +1524,28 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
     Prelude { ids, ty_region }
 }
 
+/// Whether a module may take `[cell_base, map_top)` of the arena. The host moves the two cursors
+/// towards each other and hands each translation the gap between them, so a request outside the
+/// arena names a range that another module's cells or maps already hold.
+fn check_arena(cell_base: u64, map_top: u64) -> Result<(), String> {
+    if cell_base < LINK_BASE || cell_base > LINK_END || cell_base % 4 != 0 {
+        return Err(format!("link-cell base 0x{cell_base:x} is outside the arena"));
+    }
+    if map_top > LINK_END || map_top % MAP_SLOT != 0 || map_top < cell_base {
+        return Err(format!("map top 0x{map_top:x} is outside the arena above 0x{cell_base:x}"));
+    }
+    Ok(())
+}
+
 pub fn translate(
     images: Images,
     cfg: &Config,
     argv: &[Vec<u8>],
     envp: &[Vec<u8>],
     cell_base: u64,
+    map_top: u64,
 ) -> Result<Output, String> {
-    if cell_base < LINK_BASE || cell_base > LINK_END || cell_base % 4 != 0 {
-        return Err(format!("link-cell base 0x{cell_base:x} is outside the arena"));
-    }
+    check_arena(cell_base, map_top)?;
     let elf = images.main;
     let ranges = elf.instruction_ranges();
     if ranges.is_empty() {
@@ -1591,7 +1612,7 @@ pub fn translate(
         }
     }
 
-    let (map_base, map_bytes) = allocate_maps(&mut regions, cell_base);
+    let (map_base, map_bytes) = allocate_maps(&mut regions, map_top);
 
     let stack_top = plan.stack_top;
     let stack_floor = plan.stack_floor;
@@ -1664,6 +1685,7 @@ pub fn translate(
         track_slots: cfg.track_slots,
         mem_size,
         cell_base,
+        map_top,
         chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
@@ -1741,6 +1763,7 @@ pub fn translate(
     pages.dedup();
     Ok(Output {
         pages,
+        cells: links.len() as u64 * 4,
         links,
         entry,
         sp,
@@ -1784,6 +1807,9 @@ struct Layout {
     track_slots: bool,
     mem_size: u64,
     cell_base: u64,
+    /// Where the maps of a later module start, which is the ceiling the cells of this one may not
+    /// pass: the host moves it down by what each translation's maps took.
+    map_top: u64,
     /// How many 4 GiB memories the guest's address space is carved into: one means every access is
     /// inline, and more mean the ones above the first go through a helper.
     chunks: u32,
@@ -2052,11 +2078,15 @@ impl Inliner<'_> {
     }
 }
 
-/// How wide one slot of a dispatch map is, and how few a map ever has: a 64-bit key, and the block
-/// of this region the key names. A key of zero is an empty slot, which no pc can be.
-const MAP_SLOT: u64 = 16;
+/// How wide one slot of a dispatch map is, and how few a map ever has: the key of the pc, and the
+/// block of this region the key names. A key of zero is an empty slot, which no pc can be.
+///
+/// The key is `pc >> 2` in a word, because the two bits an instruction address never sets are the
+/// only thing the shift costs: a word holds every pc of the first four chunks, and a pc above them
+/// misses the map and reaches the dispatcher, which is where it went before there was one.
+const MAP_SLOT: u64 = 8;
 /// `MAP_SLOT` as the shift the lookup scales its slot by.
-const MAP_SHIFT: u32 = 4;
+const MAP_SHIFT: u32 = 3;
 const MAP_MIN_SLOTS: u64 = 8;
 /// The most a module's maps may take of the arena. A region whose map did not fit loses its lookup
 /// and keeps the dispatcher, which is what it had before.
@@ -2070,11 +2100,10 @@ const MAP_BYTES_MAX: u64 = 4 << 20;
 /// sites all read the one table, and the map of the region that took the handlers in decides where
 /// each of them goes.
 ///
-/// The maps grow down from the top of the arena while the link cells grow up from the bottom, and
-/// the cell base says how far up the cells have come: the host hands out cell bases in order, so the
-/// top of the arena holds the modules of this run and nothing else, and two modules never share a
-/// slot of it.
-fn allocate_maps(regions: &mut [Region], cell_base: u64) -> (u64, Vec<u8>) {
+/// The maps grow down from `map_top` while the link cells grow up from the bottom of the arena: the
+/// host moves the two cursors towards each other, so a module never takes a range whose cells or
+/// maps another module holds, and the arena is spent when the two meet.
+fn allocate_maps(regions: &mut [Region], map_top: u64) -> (u64, Vec<u8>) {
     // One map per region, keyed on every block start it holds: an interpreter's computed goto lands
     // on one of a few hundred handlers, all of them blocks of the one region that took them in, and
     // the map answers every dispatch site of that region with the single copy.
@@ -2098,7 +2127,10 @@ fn allocate_maps(regions: &mut [Region], cell_base: u64) -> (u64, Vec<u8>) {
         let keys: Vec<u64> = region.blocks.iter().map(|b| b.addr).collect();
         groups.push((i, brs, keys));
     }
-    let slots_of = |count: usize| (count as u64 * 2).next_power_of_two().max(MAP_MIN_SLOTS);
+    // Three slots for every two keys: linear probing has to meet an empty slot, and the power of two
+    // that rounds it up leaves a probe of a step or two while a map holds most of a page's blocks.
+    let slots_of =
+        |count: usize| (count as u64 * 3 / 2 + 1).next_power_of_two().max(MAP_MIN_SLOTS);
     let bytes_of = |ts: &Vec<u64>| slots_of(ts.len()) * MAP_SLOT;
     let mut keep = groups.len();
     let mut total: u64 = groups.iter().map(|(_, _, ts)| bytes_of(ts)).sum();
@@ -2107,8 +2139,7 @@ fn allocate_maps(regions: &mut [Region], cell_base: u64) -> (u64, Vec<u8>) {
         total -= bytes_of(&groups[keep].2);
     }
     groups.truncate(keep);
-    let used = cell_base - LINK_BASE;
-    let Some(top) = LINK_END.checked_sub(used + total).filter(|&t| t >= LINK_BASE) else {
+    let Some(top) = map_top.checked_sub(total).filter(|&t| t >= LINK_BASE) else {
         return (0, Vec::new());
     };
     let mut blob = vec![0u8; total as usize];
@@ -2121,13 +2152,14 @@ fn allocate_maps(regions: &mut [Region], cell_base: u64) -> (u64, Vec<u8>) {
             regions[i].maps.insert(pc, (at, mask));
         }
         for t in &ts {
-            let mut slot = (((*t >> 2) as u32) & mask) as usize;
+            let key = (*t >> 2) as u32;
+            let mut slot = (key & mask) as usize;
             loop {
                 let o = off + slot * MAP_SLOT as usize;
-                if blob[o..o + 8] == [0u8; 8] {
-                    blob[o..o + 8].copy_from_slice(&t.to_le_bytes());
+                if blob[o..o + 4] == [0u8; 4] {
+                    blob[o..o + 4].copy_from_slice(&key.to_le_bytes());
                     let block = regions[i].index_of[t] as u32;
-                    blob[o + 8..o + 12].copy_from_slice(&block.to_le_bytes());
+                    blob[o + 4..o + 8].copy_from_slice(&block.to_le_bytes());
                     break;
                 }
                 slot = (slot + 1) & mask as usize;
@@ -4096,11 +4128,11 @@ impl<'a> RegionEmitter<'a> {
         self.f.mark();
         let at = self.f.body.len();
         self.f.lg(r);
+        self.f.i64c(2);
+        self.f.op(I64_SHR_U);
         self.f.ls(L_T0);
         self.f.lg(L_T0);
         self.f.wrap_i64();
-        self.f.i32c(2);
-        self.f.op(I32_SHR_U);
         self.f.i32c(mask as i32);
         self.f.op(I32_AND);
         self.f.i32c(MAP_SHIFT as i32);
@@ -4108,13 +4140,16 @@ impl<'a> RegionEmitter<'a> {
         self.f.i32c(base as i32);
         self.f.op(I32_ADD);
         self.f.ls(L_TI);
+        // The key is a word, so the comparison is against all of the shifted pc a word holds: a pc
+        // whose key is longer reads as the miss the dispatcher answers.
         self.f.lg(L_TI);
-        self.f.mem(I64_LOAD, 3, 0);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.op(I64_EXTEND_I32_U);
         self.f.lg(L_T0);
         self.f.op(I64_EQ);
         self.open_if();
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 8);
+        self.f.mem(I32_LOAD, 2, 4);
         self.f.ls(L_PC);
         // The budget a backward branch draws on: a dispatch loop is the one kind of loop that never
         // reaches a branch of its own, and a thread that never hands the host back would keep the
@@ -4134,7 +4169,8 @@ impl<'a> RegionEmitter<'a> {
         self.open_if();
         self.sync_out();
         self.f.i32c(SHADOW_RESUME as i32);
-        self.f.lg(L_T0);
+        // The pc itself, not the key the lookup was made with: the host resumes the guest here.
+        self.f.lg(r);
         self.f.mem(I64_STORE, 3, 0);
         self.f.i64c(0);
         self.f.op(RETURN);
@@ -4401,7 +4437,8 @@ impl<'a> RegionEmitter<'a> {
                     self.emit_jump(t);
                     return Ok(());
                 }
-                let capacity = ((LINK_END - self.layout.cell_base) / 4) as usize;
+                let room = self.layout.map_top.saturating_sub(self.layout.cell_base);
+                let capacity = (room / 4) as usize;
                 let cell = if self.next_cell < capacity {
                     let cell = self.layout.cell_base + 4 * self.next_cell as u64;
                     self.next_cell += 1;
@@ -9518,6 +9555,8 @@ pub struct PageOutput {
     pub links: Vec<(u64, u64)>,
     /// The bytes of the arena this module's dispatch maps took.
     pub maps: u64,
+    /// The bytes of the arena this module's link cells took, from the base the host named.
+    pub cells: u64,
     pub unsupported: Vec<(u64, String)>,
 }
 
@@ -9530,10 +9569,9 @@ pub fn translate_page(
     at: u64,
     cfg: &Config,
     cell_base: u64,
+    map_top: u64,
 ) -> Result<PageOutput, String> {
-    if cell_base < LINK_BASE || cell_base > LINK_END || cell_base % 4 != 0 {
-        return Err(format!("link-cell base 0x{cell_base:x} is outside the arena"));
-    }
+    check_arena(cell_base, map_top)?;
     let page = at & !0xfff;
     let insns = &site.insns;
     let entries = &site.entries;
@@ -9581,7 +9619,7 @@ pub fn translate_page(
     m.mem_imports = (0..plan.chunks)
         .map(|k| ("env".to_string(), if k == 0 { "mem".to_string() } else { format!("g{k}") }))
         .collect();
-    let (map_base, map_bytes) = allocate_maps(&mut regions, cell_base);
+    let (map_base, map_bytes) = allocate_maps(&mut regions, map_top);
     push_sparse(&mut m, map_base, &map_bytes);
     let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, true);
     let layout = Layout {
@@ -9593,6 +9631,7 @@ pub fn translate_page(
         track_slots: cfg.track_slots,
         mem_size: plan.mem_size,
         cell_base,
+        map_top,
         chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
@@ -9631,5 +9670,12 @@ pub fn translate_page(
         out_regions.push(PageRegion { entry: region.blocks[0].addr, slots });
     }
     unsupported.sort();
-    Ok(PageOutput { wasm: m.encode(), regions: out_regions, links, maps: map_bytes.len() as u64, unsupported })
+    Ok(PageOutput {
+        wasm: m.encode(),
+        regions: out_regions,
+        cells: links.len() as u64 * 4,
+        links,
+        maps: map_bytes.len() as u64,
+        unsupported,
+    })
 }

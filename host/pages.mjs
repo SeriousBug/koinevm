@@ -31,9 +31,10 @@ const ACCESS_HELPERS = 23;
 const REG_INT = 33;
 const REG_VEC = 32;
 const TABLE_SLOT = 16;
-/// Static-call cells occupy the top of the old dispatch arena: `LINK_BASE` and `LINK_END` in
-/// src/emit.rs.
-const LINK_BASE = 0x3e00_0000;
+/// The arena the static-call cells and the dispatch maps of a translation take: `LINK_BASE` and
+/// `LINK_END` in src/emit.rs. The cells rise from the bottom and the maps fall from the top, and a
+/// translation is what their distance has left.
+const LINK_BASE = 0x3000_0000;
 const LINK_END = 0x4000_0000;
 /// Where the dispatch arena ends: `TABLE_MAX_SLOTS` in src/emit.rs leaves the cell range untouched.
 const TABLE_ARENA_END = LINK_BASE;
@@ -41,7 +42,7 @@ const TABLE_ARENA_END = LINK_BASE;
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
 /// The conventions this host shares with a module besides the table's: `ABI` in src/emit.rs.
-const ABI = 3;
+const ABI = 4;
 /// Where a slot's category and used flag sit in its pad word: `SLOT_CATEGORY` in src/emit.rs.
 const SLOT_CATEGORY = 4;
 const SLOT_USED = 5;
@@ -80,6 +81,7 @@ export class Translator {
     this.head = null;
     this.dead = null;
     this.cellTail = LINK_BASE;
+    this.mapTail = LINK_END;
     this.pageQueue = Promise.resolve();
     this.child.stdout.on("data", (chunk) => {
       this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
@@ -152,18 +154,29 @@ export class Translator {
     // in progress. The answer says how much of the arena its call sites actually used.
     const run = async () => {
       const cellBase = this.cellTail;
+      const mapTop = this.mapTail;
       const answer = await this.ask(
-        `page ${from} ${where} ${at.toString(16)} ${cellBase.toString(16)}${tail}`,
+        `page ${from} ${where} ${at.toString(16)} ` +
+          `${cellBase.toString(16)} ${mapTop.toString(16)}${tail}`,
       );
       if (answer.ok) {
-        const cells = answer.links?.length ?? 0;
-        // The maps of a module grow down from the top of the arena, so what it took has to come off
-        // the top as well as the cells coming off the bottom.
-        const taken = cells * 4 + (answer.maps ?? 0);
-        if (this.cellTail + taken - LINK_BASE > (LINK_END - LINK_BASE) / 2) {
+        const cells = answer.cells ?? 0;
+        const maps = answer.maps ?? 0;
+        if (process.env.KOINEVM_TRACE_ARENA) {
+          const up = this.cellTail - LINK_BASE;
+          const down = LINK_END - this.mapTail;
+          console.error(
+            `arena 0x${at.toString(16)}: ${cells} cells bytes, ${maps} map bytes, of ${up}+${down}`,
+          );
+        }
+        // Cells rise from the bottom of the arena and maps fall from the top: a translation of a
+        // page keeps what it took, because the code it translated may still be running, so the
+        // arena is spent when the two cursors meet.
+        if (cellBase + cells > mapTop - maps) {
           return { ok: false, error: "link-cell arena exhausted" };
         }
-        this.cellTail += taken;
+        this.cellTail = cellBase + cells;
+        this.mapTail = mapTop - maps;
       }
       return answer;
     };
@@ -183,7 +196,7 @@ export class Translator {
     const args = [...argv.map(hex), String(envp.length), ...envp.map(hex)].join(" ");
     const out = join(tmpdir(), `koinevm-image-${process.pid}-${(imageSerial += 1)}.wasm`);
     const answer = await this.ask(
-      `image ${path} ${out} ${this.cellTail.toString(16)} ${argv.length} ${args}`,
+      `image ${path} ${out} ${this.cellTail.toString(16)} ${this.mapTail.toString(16)} ${argv.length} ${args}`,
     );
     if (!answer.ok) return answer;
     try {
@@ -191,9 +204,10 @@ export class Translator {
     } finally {
       rmSync(out, { force: true });
     }
-    // A whole image carries maps only when it carries code, and a bootstrap image carries none:
-    // what it took still has to come off the top of the arena for the pages translated after it.
-    this.cellTail += answer.meta.maps ?? 0;
+    // What an image took comes off both cursors before a page is translated: a bootstrap image has
+    // no code of its own, and a whole one is the only translation its arena holds.
+    this.cellTail += answer.meta.cells ?? 0;
+    this.mapTail -= answer.meta.maps ?? 0;
     return answer;
   }
 
