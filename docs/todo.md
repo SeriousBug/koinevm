@@ -12,9 +12,10 @@ The acceptance case is now written and failing: `tests/smc.c` grew a same-page s
 caller and the patched callee are translated into the same module. With linking in, that scenario
 returns the old code after the page is rewritten. The separate-page scenario passes, because
 dropping the caller's module hides the hole; when caller and callee share a module, a linked cell
-survives the write, or a dispatch entry does, and the old bytes keep running. Dropping page modules
-whose *blocks* fall in the invalidated range, rather than whose key does, was tried and did not fix
-it.
+survives the write, or a dispatch entry does, and the old bytes keep running. Recording, per module, the pages it holds and dropping every module that covers the range was
+tried; it is in the tree and the same-page case still fails, so a module's coverage is not the
+only way a stale entry survives. The next place to look is a second translation of the same page
+under a different entry, whose dispatch entries are not the ones being cleared.
 
 The second thing is that a one-entry payload cache in the dispatcher, tried on top, traps with
 `table index is out of bounds` on the `blr` workload, so the cache as built reads a payload that

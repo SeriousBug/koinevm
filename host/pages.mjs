@@ -187,6 +187,10 @@ export class Mach {
     this.table = instance.exports.tbl;
     this.lineage = new Lineage(this.table.length);
     this.pageInstances = new Map();
+    /// Which pages each installed page module holds, by key: what a write has to consult to know
+    /// whether a module's code is stale, since a module's key names the pc that asked for it and not
+    /// the code it carries.
+    this.covers = new Map();
     /// Pages the guest has written to since they were translated: the file no longer says what
     /// they hold, so the next translation of one is taken from memory instead. Held as merged
     /// ranges, because the ranges a program names are its whole arenas: a munmap of a 4 GiB heap
@@ -252,6 +256,14 @@ export class Mach {
       this.table.set(base + i, inst.exports[`r${i}`]);
     }
     this.pageInstances.set(key, { source, instance: inst });
+    // The pages this module actually holds. A region runs past the page it was asked about, so a
+    // module can carry code from the two pages above it, and a write there has to find this module
+    // by what it holds rather than by the pc in its key.
+    const pages = new Set();
+    for (const region of source.regions) {
+      for (const [, block] of region.slots) pages.add(block & ~0xfff);
+    }
+    this.covers.set(key, pages);
     return inst;
   }
 
@@ -450,7 +462,19 @@ export class Mach {
     for (const key of [...this.lineage.slotOf.keys()]) {
       const at = key.lastIndexOf(":");
       const pc = Number(key.slice(at + 1));
-      if (!(pc >= lo && pc < hi)) continue;
+      // The blocks decide, not the key: a module carries the regions of the page it was asked about
+      // and the pages those regions run into, so a caller and the callee it was translated with are
+      // one stale unit when either one's page is rewritten.
+      let hit = pc >= lo && pc < hi;
+      if (!hit) {
+        for (const covered of this.covers.get(key) ?? []) {
+          if (covered >= lo && covered < hi) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit) continue;
       const page = this.pageInstances.get(key);
       if (page) {
         for (const region of page.source.regions) {
@@ -458,6 +482,7 @@ export class Mach {
         }
         this.pageInstances.delete(key);
       }
+      this.covers.delete(key);
       this.lineage.slotOf.delete(key);
       pageModules.delete(key);
     }
