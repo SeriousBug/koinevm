@@ -181,6 +181,11 @@ pub const TABLE_MAX_SLOTS: u64 = (LINK_BASE - TABLE_BASE) / TABLE_SLOT;
 /// probes. The host grows the table while the guest is stopped and doubling moves it, so neither can
 /// be a constant in the code the dispatcher runs.
 pub const TABLE_AT: u64 = 0x130;
+/// The last dispatch slot the probe resolved to, or zero. A `blr` and a `ret` name their target at
+/// run time, so no cell can be linked ahead for them; the slot the last one landed in is what a loop
+/// asks for again, and the tag stored in the table validates it before it is used.
+pub const DISPATCH_CACHE: u64 = DISPATCH_CACHE_AT;
+pub const DISPATCH_CACHE_AT: u64 = 0x138;
 /// Regions in the wasm table: a dispatch word holds `slot + 1` in the twenty bits above the block.
 /// One million regions is twelve times what the largest library in the tree needs.
 pub const TABLE_SLOTS_MAX: u32 = (1 << (32 - BLOCK_BITS)) - 1;
@@ -2296,6 +2301,36 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.i64c(1);
     f.op(I64_ADD);
     f.ls(WANT); // want
+    // One entry of the probe's own answer, kept where a repeat of it costs three loads instead of a
+    // hash and a walk. It is validated against the table's tag every time, so a table the host moved
+    // or an entry it cleared falls through to the probe rather than dispatching to a stale region.
+    f.block(); // $cached
+    f.i32c(DISPATCH_CACHE as i32);
+    f.mem(I32_LOAD, 2, 0);
+    f.ls(SLOTA);
+    f.lg(SLOTA);
+    f.op(IF);
+    f.body.push(0x40);
+    f.lg(SLOTA);
+    f.mem(I64_LOAD, 3, 8);
+    f.lg(WANT);
+    f.op(I64_EQ);
+    f.lg(SLOTA);
+    f.mem(I32_LOAD, 2, 0);
+    f.ls(IDX);
+    f.lg(IDX);
+    f.op(I32_EQZ);
+    f.op(I32_EQZ);
+    f.op(I32_AND);
+    f.op(IF);
+    f.body.push(0x40);
+    f.br(2); // $cached
+    f.end();
+    f.end();
+
+    f.block(); // $found
+    // The cache above overwrites the slot index, so where the walk starts is computed here, once per
+    // dispatch, rather than before the cache is consulted.
     f.lg(KEY);
     f.lg(TMASK);
     f.op(I64_EXTEND_I32_U);
@@ -2303,7 +2338,6 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.wrap_i64();
     f.ls(IDX); // slot
 
-    f.block(); // $found
     f.loop_();
     f.lg(TBASE);
     f.lg(IDX);
@@ -2326,6 +2360,9 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
         f.i32c(1);
         f.mem(I32_STORE8, 0, SLOT_USED);
     }
+    f.i32c(DISPATCH_CACHE as i32);
+    f.lg(SLOTA);
+    f.mem(I32_STORE, 2, 0);
     f.lg(SLOTA);
     f.mem(I32_LOAD, 2, 0); // payload
     f.ls(IDX);
@@ -2351,6 +2388,7 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.br(0); // keep probing
     f.end(); // loop
     f.end(); // $found
+    f.end(); // $cached
 
     f.lg(IDX);
     f.op(I32_EQZ);
