@@ -271,6 +271,18 @@ export class Kernel {
     return this.space.copyOut(a, len);
   }
 
+  /// The guest's bytes at `x` without a copy, for the one caller shape that can take them where
+  /// they are: something done with them before the guest runs again, like `fs.writeSync`. A buffer
+  /// view of the wasm memory is detached by a `memory.grow`, so it cannot outlive the call. A range
+  /// that spans two chunks has no such view, and is copied.
+  view(x, len) {
+    const a = this.addr(x);
+    if (!this.inBounds(a, len)) return null;
+    const at = a % CHUNK;
+    if (at + len > CHUNK) return this.space.copyOut(a, len);
+    return Buffer.from(this.space.memoryOf(a).buffer, at, len);
+  }
+
   put(x, bytes) {
     const a = this.addr(x);
     if (!this.inBounds(a, bytes.length)) return false;
@@ -782,9 +794,9 @@ export class Kernel {
     });
 
     this.on(64, (k, fd, buf, count) => {
-      const bytes = k.read(buf, Math.min(Number(count), 0x7ffff000));
+      const bytes = k.view(buf, Math.min(Number(count), 0x7ffff000));
       if (bytes === null) return k.fail(EFAULT);
-      return [BigInt(writeBytes(k, Number(fd), Buffer.from(bytes))), 0];
+      return [BigInt(writeBytes(k, Number(fd), bytes)), 0];
     });
 
     // A write at an offset, which is how a database writes one page of a file without seeking:
@@ -816,7 +828,9 @@ export class Kernel {
     // as two iovecs and a path that only knew files would refuse it.
     const writeBytes = (k, fd, bytes) => {
       const entry = k.files.get(fd);
-      if (entry && entry.kind === "socket") return entry.desc.send(bytes, null);
+      // A socket's send queue, and the stream behind it, still hold the bytes after this returns,
+      // so those get a copy. Everything else is done with them before the guest runs again.
+      if (entry && entry.kind === "socket") return entry.desc.send(Buffer.from(bytes), null);
       const wrote = k.files.write(fd, bytes);
       if (wrote > 0) k.wake();
       return wrote;
@@ -831,7 +845,7 @@ export class Kernel {
         const entry = k.addr(iov) + i * 16;
         const at = k.u64(entry);
         const len = Number(k.u64(entry + 8));
-        const bytes = k.read(at, len);
+        const bytes = k.view(at, len);
         if (bytes === null) {
           if (TRACE_SYSCALLS)
             console.error(`  writev fd=${Number(fd)} iov[${i}] at=0x${at.toString(16)} len=${len} unreachable`);
@@ -839,7 +853,7 @@ export class Kernel {
         }
         if (TRACE_SYSCALLS)
           console.error(`  writev fd=${Number(fd)} ${JSON.stringify(Buffer.from(bytes).toString("latin1"))}`);
-        const wrote = writeBytes(k, Number(fd), Buffer.from(bytes));
+        const wrote = writeBytes(k, Number(fd), bytes);
         if (typeof wrote === "number" && wrote < 0) return [BigInt(wrote), 0];
         total += wrote;
       }
@@ -859,7 +873,7 @@ export class Kernel {
       const at = off === 0n ? null : Number(BigInt.asUintN(64, k.u64(off)));
       const bytes = at === null ? k.files.read(Number(input), n) : k.files.pread(Number(input), n, at);
       if (typeof bytes === "number") return [BigInt(bytes), 0];
-      const wrote = writeBytes(k, Number(out), Buffer.from(bytes));
+      const wrote = writeBytes(k, Number(out), bytes);
       if (wrote > 0 && at !== null) k.put64(off, BigInt(at + wrote));
       return [BigInt(wrote), 0];
     });
@@ -1784,7 +1798,7 @@ export class Kernel {
       if (typeof desc === "number") return [BigInt(desc), 0];
       const to = k.socketAddr(desc, addr, addrlen);
       if (typeof to === "number") return [BigInt(to), 0];
-      const bytes = k.read(buf, Math.min(Number(len), 0x7ffff000));
+      const bytes = k.view(buf, Math.min(Number(len), 0x7ffff000));
       if (bytes === null) return k.fail(EFAULT);
       return [BigInt(desc.send(Buffer.from(bytes), to)), 0];
     });

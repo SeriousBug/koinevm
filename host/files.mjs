@@ -1107,7 +1107,9 @@ export class Files {
     if (!entry) return -EBADF;
     if (entry.desc) entry.desc.activity = (entry.desc.activity ?? 0) + 1;
     if (entry.kind === "stdout" || entry.kind === "stderr" || entry.kind === "console") {
-      (fd === 2 ? process.stderr : process.stdout).write(data);
+      // A stream of this machine's holds the bytes until its own write completes, and the guest's
+      // memory is not its to hold: the copy is here, because the caller hands over a view.
+      (fd === 2 ? process.stderr : process.stdout).write(Buffer.from(data));
       return data.length;
     }
     if (entry.kind === "pipe") {
