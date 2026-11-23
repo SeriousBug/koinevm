@@ -490,7 +490,10 @@ export class AddressSpace {
     }
     if (writable && prot & PROT.WRITE) this.forget(addr, addr + len);
     for (let p = pageOf(addr); p < pageOf(addr + len); p++) {
-      this.ptes[p] = this.protBits(prot);
+      // A read-only page still holds its translation: nothing was written, so nothing is stale. The
+      // bit is what the next request for write consults, and clearing it here is how a page that
+      // went back to read-only and was then made writable kept running the bytes it replaced.
+      this.ptes[p] = this.protBits(prot) | (this.ptes[p] & PTE.TRANSLATED);
     }
     return 0;
   }

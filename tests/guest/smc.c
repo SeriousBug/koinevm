@@ -78,6 +78,30 @@ __attribute__((noinline)) int patchme(void) {
     return seed;
 }
 
+/// A caller and the function it patches in the same page. One translation holds both, and the page
+/// goes read-only between the two writes, which is where the translation used to be forgotten about.
+__attribute__((noinline)) int patchme_same(void) {
+    return seed;
+}
+
+void run_same(void) {
+    unsigned int *code = (unsigned int *)(unsigned long)patchme_same;
+    unsigned long page = (unsigned long)patchme_same & ~(unsigned long)(PAGE - 1);
+
+    check(patchme_same() == 1, "same-page function as compiled");
+    check(mprotect_((void *)page, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) == 0,
+          "same-page page is made writable");
+    code[0] = 0x52800540;
+    code[1] = 0xd65f03c0;
+    __asm__ volatile("" ::: "memory");
+    flush(code, 8);
+
+    check(patchme_same() == 42, "same-page patched function is what runs");
+    check(patchme_same() == 42, "same-page patched function keeps running");
+    check(mprotect_((void *)page, PAGE, PROT_READ | PROT_EXEC) == 0, "same-page page goes back to read only");
+    check(patchme_same() == 42, "same-page patched code is still what runs");
+}
+
 void run(unsigned long *sp) {
     (void)sp;
     unsigned int *code = (unsigned int *)(unsigned long)patchme;
@@ -101,6 +125,7 @@ void run(unsigned long *sp) {
     check(mprotect_((void *)page, PAGE, PROT_READ | PROT_EXEC) == 0, "and the page goes back to read only");
     check(patchme() == 42, "the patched code is still what runs");
 
+    run_same();
     put(failures ? "smc: FAILURES\n" : "smc: all checks passed\n");
     guest_exit(failures ? 1 : 0);
 }
