@@ -4,47 +4,91 @@ Working notes, newest first. Each entry says what, why, and what would show it w
 
 ## Link static edges, and stop hashing on every transfer
 
-**What.** A `bl` whose target is known at translation time, and a direct branch leaving a region,
-should reach their target without the dispatcher: a cell per exit, pointed straight at the target's
-entry once that target is installed, and back at a fallback stub carrying the exit's pc when it is
-invalidated. Emit those exits as `return_call_indirect`, so the transfer costs no wasm stack.
+**State.** Implemented once, measured, and reverted (commit `118cb80`, reverted in `d49f525`). It
+worked: a static call went from 23.10 to 8.44 ns/op on the 50M-call loop, with the indirect case and
+CPython unchanged because both are `blr`. Two things stopped it.
 
-**Why.** Every transfer today is: an i64 pc returned, an open-addressed probe over 16-byte slots in
-guest memory, a store of the pc into `SHADOW_PC`, a `call_indirect`, then the callee's prologue,
-which re-checks the stack page and reloads FPCR from the shadow. python3's image has 158,725 exit
-sites, of which 63,489 are calls. Measured on this machine: the 500M-iteration integer kernel runs at
-1.66x native while a CPython loop costs 168 ns per iteration against 3.3 ns native, about 50x. The
-difference between those two workloads is transfers, not arithmetic, and 50x is what a transfer
-costing what ten to thirty guest instructions cost looks like. `docs/dispatch.md` measured the old
-parameter-list ABI at 22.6 ns per call against 1.3 ns for the same call carrying nothing, which is
-the same effect from the other side.
+The acceptance case is now written and failing: `tests/smc.c` grew a same-page scenario, where the
+caller and the patched callee are translated into the same module. With linking in, that scenario
+returns the old code after the page is rewritten. The separate-page scenario passes, because
+dropping the caller's module hides the hole; when caller and callee share a module, a linked cell
+survives the write, or a dispatch entry does, and the old bytes keep running. Dropping page modules
+whose *blocks* fall in the invalidated range, rather than whose key does, was tried and did not fix
+it.
 
-**Why now, and not before.** `docs/dispatch.md` says a `return_call_indirect` to the next region
-"would not have helped", because a tail call pushes its arguments in the caller and the register file
-used to be those arguments. The register file has been globals since, so a tail call carries one i32
-block index. That paragraph is corrected now; the reasoning expired.
+The second thing is that a one-entry payload cache in the dispatcher, tried on top, traps with
+`table index is out of bounds` on the `blr` workload, so the cache as built reads a payload that
+belongs to no live slot. It was not kept.
 
-**How.**
+So the order is: make invalidation complete first — every cell and every dispatch entry that any
+live module owns, by block and not by key — and only then re-land the link cells. That is the
+"record what a module covers" item below, and it is now the blocker rather than an optimisation.
 
-- `src/wasm.rs` has no return-call opcodes. Add `return_call_indirect` and the table form it needs.
-- Allocate a link cell per static exit: the target's table index, or the fallback's. Initialise to a
-  fallback stub with the same signature carrying the exit's pc, so an unlinked call still resumes.
-- Extend the translation metadata so the host knows caller-to-target edges, and patch every cell that
-  names a target when that target is installed. Reset them to the fallback before the target's
-  dispatch entries are cleared, on both the `mprotect`/`munmap` path and the store path.
-- Keep `br`, `blr` and `ret` on the hash: they carry a value, and the whole 64-bit pc is the key.
-- Keep a no-tail-call encoding, the way the studied runtime keeps a whole second core. Node and
-  WebKit both have the feature; an engine that does not must still run.
+**What.** A `bl` whose target is known at translation time should reach it without the dispatcher:
+one cell per call site, holding where the target is, filled in when that target is installed and
+cleared when it is invalidated. Emit the call as `return_call_indirect`, so the transfer costs no
+wasm stack and the dispatcher is not entered.
 
-**Measure first.** We have exit sites counted statically and no count of dispatches taken. A u32
-counter bumped in the dispatcher, one per exit kind, printed at exit, turns the 50x inference into
-arithmetic and says which of the four kinds to link first. Then a fixture of 10M calls to a tiny
-function, before and after, reporting ns per call.
+**Why.** A guest call costs 23.10 ns against 0.88 native, and a call through a function pointer
+24.04 against 0.71. Both are the same path: `emit_term` turns `bl` into a returned pc exactly as it
+does `blr`, so a call and its `ret` are two dispatcher transfers at about 11.5 ns each. Measured with
+a 50M-iteration loop compiled by the guest's own gcc and by clang for the oracle. Inside a region a
+branch is 1.73 ns against 0.45, which is why the 500M-iteration integer kernel is 1.66x native while
+CPython, which crosses the dispatcher several times per bytecode, is 18-20x. A Python-level call adds
+302 ns, about thirteen guest calls.
 
-**Risks.** A cell pointing at a target that has been invalidated is a wrong answer, so the ordering
-of unlink and clear is the correctness surface, and self-modifying code can arrive while a linked
-callee is on the wasm stack. The table moves when it grows, so a cell must hold an index and not a
-base. A poll on a backward branch has to survive a tail call, or a hot loop stops being preemptible.
+A transfer costs, in the order the code pays it: the open-addressed probe (table base and mask loads,
+a 64-bit hash, a 16-byte slot's tag load, compare, loop), a store of the pc into `SHADOW_PC`, the
+`call_indirect`, and the callee prologue (a page-table load and compare for the stack pointer, and a
+reload of FPCR from the shadow).
+
+**Why now.** `docs/dispatch.md`'s line that a `return_call_indirect` "would not have helped" was
+written when the register file was the region's parameter list, because a tail call pushes its
+arguments in the caller. The file is in globals, so a tail call carries one i32.
+
+**How.** A cell is a u32 in guest memory holding the target's dispatch payload:
+`((region + 1) << BLOCK_BITS) | block`, which is what the host already computes in `dispatch()`. Zero
+means unlinked and takes today's path.
+
+At a `bl` site with static target:
+
+    ;; cell base + 4 * site is a u32 the host maintains
+    load cell
+    if (cell != 0)
+        block index := cell & BLOCK_MASK
+        table index := (cell >> BLOCK_BITS) - 1
+        return_call_indirect ty_region (table 0)
+    ;; unlinked: what the site does today
+    x30 := addr + 4
+    return t
+
+The cell holds a payload and not a function reference, so patching is a 32-bit store and needs no
+table bookkeeping; the table index is the same number the host writes into dispatch slots, so it is
+correct even when the host grows and moves the table.
+
+- `src/wasm.rs` needs `return_call_indirect` (0x13) and the table form its immediate takes.
+- `src/emit.rs`: an arena of cells, one per static `bl` site, base passed in with the translation so
+  a page module's cells never collide with the image's or another page's; the cell address is a
+  constant in the emitted code. The metadata reports, per site, the cell address and the target pc.
+- `src/main.rs`: pass the cell base in `page` and `image` requests and carry the site list in the
+  reply, alongside the regions it already lists.
+- `host/pages.mjs`: allocate cell ranges per module, and patch a cell in `dispatch()` when the pc it
+  names is installed, reading the payload that `dispatch()` computes. `forgetRange` zeroes every cell
+  whose target falls in the range before clearing dispatch entries. Cells are per process, so a fork
+  inherits them with the memory and they name the child's own table slots.
+- `ret`, `blr` and `br` stay on the hash in this step.
+
+**What it should show.** The 50M-call loop in `/tmp/xfer.c`, compiled in the guest by its own gcc,
+goes from 23.10 ns per call to whatever one indirect call plus a prologue costs, with the `ret` half
+of the pair still on the dispatcher. Then the CPython loop, `git status` and the integer kernel, to
+confirm nothing else regressed.
+
+**Risks.** A cell pointing at an invalidated target is a wrong answer, so cells are cleared before
+the dispatch entries they name, on both the `mprotect`/`munmap` path and the store path. A poll on a
+backward branch must survive a tail call, or a hot loop stops being preemptible. `return_call_indirect`
+needs the wasm tail-call feature, which current Node, WebKit and Chrome all have; a page that cannot
+be linked falls back to the return-pc path, so nothing depends on it for correctness.
+
 
 ## Also from the CheerpX study, smaller
 
