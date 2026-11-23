@@ -194,7 +194,7 @@ fn place(
         concat!(
             "{{\"entry\":{},\"sp\":{},\"mem_pages\":{},\"chunks\":{},\"code_lo\":{},\"code_hi\":{},",
             "\"pte_base\":{},\"table_base\":{},\"table_mask\":{},\"table_at\":{},\"table_live\":{},",
-            "\"block_bits\":{},\"abi\":{},",
+            "\"block_bits\":{},\"abi\":{},\"maps\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
             "\"stack_floor\":{},\"stack_top\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
             "\"pages\":[{}],\"links\":[{}],\"images\":[{}],\"track_slots\":{},\"slot_categories\":[{}]}}\n"
@@ -212,6 +212,7 @@ fn place(
         res.map.table_live,
         emit::BLOCK_BITS,
         emit::ABI,
+        res.maps,
         res.map.heap_base,
         res.map.heap_limit,
         res.map.mmap_base,
@@ -546,8 +547,9 @@ fn run(args: &[String]) -> Result<(), String> {
                                     })
                                     .collect();
                                 let head = format!(
-                                    "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
+                                    "{{\"ok\":true,\"bytes\":{},\"maps\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
                                     res.wasm.len(),
+                                    res.maps,
                                     regions.join(","),
                                     links.join(","),
                                     gaps.join(",")
@@ -606,8 +608,9 @@ fn run(args: &[String]) -> Result<(), String> {
                                 })
                                 .collect();
                             let head = format!(
-                                "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
+                                "{{\"ok\":true,\"bytes\":{},\"maps\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
                                 res.wasm.len(),
+                                res.maps,
                                 regions.join(","),
                                 links.join(","),
                                 gaps.join(",")

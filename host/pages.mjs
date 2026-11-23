@@ -41,7 +41,7 @@ const TABLE_ARENA_END = LINK_BASE;
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
 /// The conventions this host shares with a module besides the table's: `ABI` in src/emit.rs.
-const ABI = 2;
+const ABI = 3;
 /// Where a slot's category and used flag sit in its pad word: `SLOT_CATEGORY` in src/emit.rs.
 const SLOT_CATEGORY = 4;
 const SLOT_USED = 5;
@@ -157,10 +157,13 @@ export class Translator {
       );
       if (answer.ok) {
         const cells = answer.links?.length ?? 0;
-        if (this.cellTail + cells * 4 > LINK_END) {
+        // The maps of a module grow down from the top of the arena, so what it took has to come off
+        // the top as well as the cells coming off the bottom.
+        const taken = cells * 4 + (answer.maps ?? 0);
+        if (this.cellTail + taken - LINK_BASE > (LINK_END - LINK_BASE) / 2) {
           return { ok: false, error: "link-cell arena exhausted" };
         }
-        this.cellTail += cells * 4;
+        this.cellTail += taken;
       }
       return answer;
     };
@@ -188,6 +191,9 @@ export class Translator {
     } finally {
       rmSync(out, { force: true });
     }
+    // A whole image carries maps only when it carries code, and a bootstrap image carries none:
+    // what it took still has to come off the top of the arena for the pages translated after it.
+    this.cellTail += answer.meta.maps ?? 0;
     return answer;
   }
 
@@ -240,6 +246,12 @@ export class Mach {
     /// the pcs its code hands over.
     this.misses = 0;
     this.links = new Map();
+    /// The blocks a page named that have no slot yet, by pc: `[region slot, block]`. The dispatcher
+    /// takes one when it asks for the pc, and until then the table holds no word for it. A slot
+    /// costs a probe of the table at every dispatch of the run, and a region's blocks are mostly
+    /// reached by a `br` inside it, so a program whose regions are big would pay for slots nothing
+    /// dispatches to.
+    this.held = new Map();
     this.reload(Number(meta.table_live ?? 0));
     this.rememberLinks(meta.links);
     this.refreshLinks(meta.links);
@@ -260,6 +272,7 @@ export class Mach {
     // table is a copy with the same lineage slots, filled here with the child's own region functions.
     this.lineage = lineage;
     this.growTo(lineage.slots);
+    this.held = new Map(parent.held);
     for (const [key, page] of parent.pageInstances) {
       this.instantiate(key, page.source, lineage.slotOf.get(key));
     }
@@ -551,7 +564,10 @@ export class Mach {
       const page = this.pageInstances.get(key);
       if (page) {
         for (const region of page.source.regions) {
-          for (const [, block] of region.slots) this.clearDispatch(block);
+          for (const [, block] of region.slots) {
+            this.clearDispatch(block);
+            this.held.delete(block);
+          }
         }
         this.forgetLinks(page.source.links);
         this.pageInstances.delete(key);
@@ -573,6 +589,14 @@ export class Mach {
   }
 
   async translateAndResume(pc) {
+    // A block a page named is waiting for the slot the dispatcher would otherwise translate a page
+    // for: a poll that stopped a run at a block in the middle of its region comes back here.
+    const held = this.held.get(pc);
+    if (held !== undefined) {
+      this.held.delete(pc);
+      this.dispatch(pc, held[0], held[1], CAT_PAGE_OTHER);
+      return this.kernel.usage.run(() => this.instance.exports.run(0n, 0n, 1));
+    }
     this.misses += 1;
     const T = [performance.now()];
     const image = this.kernel.space.imageOf(pc);
@@ -663,7 +687,8 @@ export class Mach {
       // one a census will want to tell apart from the page's own entry points.
       const entry = region.entry === pc ? CAT_PAGE_TARGET : CAT_PAGE_OTHER;
       for (const [b, at] of region.slots) {
-        this.dispatch(at, base + i, b, b === 0 ? entry : CAT_PAGE_OTHER);
+        if (b === 0 || at === pc) this.dispatch(at, base + i, b, entry);
+        else this.held.set(at, [base + i, b]);
       }
     }
     this.refreshLinks(page.links);

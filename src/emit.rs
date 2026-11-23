@@ -162,7 +162,7 @@ pub const CAT_NAMES: [&str; 9] = [
 /// The conventions a module and this host share that are not visible in the module's own types: the
 /// shape of the import that carries a syscall, and what the entry points mean. A module from another
 /// build of the translator holds the older ones, and a cached one has to be refused rather than run.
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 /// How far a slot index is shifted to get its address, which the dispatcher does in a wasm shift.
 pub const TABLE_SLOT_SHIFT: u32 = 4;
 /// Bits of the payload the block index takes, below the region. A region is emitted in pieces of at
@@ -334,6 +334,11 @@ struct Block {
 struct Region {
     blocks: Vec<Block>,
     index_of: HashMap<u64, usize>,
+    /// Where a `br` finds the blocks of this region, by the pc of the `br`: one map per region,
+    /// keyed on the pc of every block it holds, and every `br` here reads that one copy. A `br`
+    /// whose value is a block of this region jumps there without leaving wasm. Empty when the
+    /// region's map did not fit in the arena.
+    maps: HashMap<u64, (u64, u32)>,
 }
 
 pub struct Stats {
@@ -355,6 +360,9 @@ pub struct Output {
     pub stats: Stats,
     pub code_lo: u64,
     pub code_hi: u64,
+    /// The bytes of the arena the dispatch maps of this module took, which the host counts with the
+    /// link cells so that no module translated later lands on them.
+    pub maps: u64,
     pub unsupported: Vec<(u64, String)>,
     /// Where the dynamic loader was placed, or zero when the program has none.
     pub interp_base: u64,
@@ -661,6 +669,10 @@ pub struct Site {
     pub sole_ref: HashMap<u64, u64>,
     /// Addresses that stay regions of their own however few references they have.
     pub pinned: BTreeSet<u64>,
+    /// The `br`s that read a jump table the image holds, by the pc of the `br`, with the code
+    /// addresses the table names. A region takes those addresses in as blocks of its own, which is
+    /// what puts a dispatch's handlers in the region that dispatches to them.
+    pub dispatch: HashMap<u64, Vec<u64>>,
 }
 
 pub fn sites<'a>(images: &[&'a Elf]) -> Site {
@@ -754,9 +766,11 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
             }
         }
     }
+    let dispatch = dispatch_targets(&insns, images);
     Site {
         pinned: images.iter().map(|i| i.entry).collect(),
         sole_ref: sole_reference(&insns),
+        dispatch,
         insns,
         entries,
         pointer_entries,
@@ -809,6 +823,9 @@ pub fn sites_of_code(at: u64, bytes: &[u8]) -> Site {
     let pointer_entries = pointer_entries(&insns);
     Site {
         sole_ref: sole_reference(&insns),
+        // A table in a page of generated code is a table the guest wrote, and a `br` through one is
+        // a jump the guest makes as often as it likes: the dispatcher answers it for now.
+        dispatch: HashMap::new(),
         pinned: BTreeSet::new(),
         insns,
         entries,
@@ -845,12 +862,152 @@ fn pointer_entries(insns: &BTreeMap<u64, Insn>) -> BTreeSet<u64> {
     out
 }
 
-/// Everything a module needs before its region bodies: the types, the two host imports and the
-/// helpers the bodies call. A page translated later repeats this exactly, so a function emitted in
-/// one module and a function emitted in the other see the same signatures and helper ids.
-struct Prelude {
-    ids: Ids,
-    ty_region: u32,
+/// Whether an instruction can write the general register `r`.
+///
+/// A lookup in front of a `br` is only worth emitting when the value the `ldr` left in the register
+/// is still the value the `br` names, and this is the question that decides it, for both the register
+/// the `br` reads and the one the table is addressed from.
+fn writes_gpr(insn: &Insn, r: u32) -> bool {
+    match *insn {
+        Insn::Adr { rd, .. }
+        | Insn::Adrp { rd, .. }
+        | Insn::AddSubImm { rd, .. }
+        | Insn::LogicalImm { rd, .. }
+        | Insn::MoveWide { rd, .. }
+        | Insn::Bitfield { rd, .. }
+        | Insn::Extract { rd, .. }
+        | Insn::OneSource { rd, .. }
+        | Insn::Div { rd, .. }
+        | Insn::ShiftReg { rd, .. }
+        | Insn::MaddMsub { rd, .. }
+        | Insn::MulHigh { rd, .. }
+        | Insn::AddSubReg { rd, .. }
+        | Insn::AddSubExt { rd, .. }
+        | Insn::AddSubCarry { rd, .. }
+        | Insn::LogicalReg { rd, .. }
+        | Insn::CondSelect { rd, .. }
+        | Insn::MulLong { rd, .. }
+        | Insn::MrsSys { rd, .. }
+        | Insn::FpToGpr { rd, .. }
+        | Insn::FpToGprFixed { rd, .. }
+        | Insn::VecHighToGpr { rd, .. }
+        | Insn::VecCopy { rd, .. } => rd == r,
+        // A load's destination, and the base a pre- or post-index form writes back.
+        Insn::LoadStore { is_load, mode, rt, rn, .. } => {
+            (is_load && rt == r) || (mode != LsMode::Register && rn == r)
+        }
+        Insn::LoadStorePair { is_load, mode, rt, rt2, rn, .. } => {
+            (is_load && (rt == r || rt2 == r)) || (mode != PairMode::Offset && rn == r)
+        }
+        Insn::Literal { rt, .. } => rt == r,
+        // An exclusive load leaves what it read in the register; a store-and-op leaves the status
+        // there, and `cas` puts the old value in either of its two operands.
+        Insn::Atomic { is_load, rt, .. } => is_load && rt == r,
+        Insn::AtomicCas { rt, rs, .. } => rt == r || rs == r,
+        // A call leaves the return address, whichever register it then uses.
+        Insn::Bl { .. } | Insn::Blr { .. } => r == 30,
+        _ => false,
+    }
+}
+
+/// The address a register holds from the `adrp` and `add`s that last wrote it before `at`.
+///
+/// A jump table is reached by `adrp x, <page>` and one or two `add`s, and none of them is
+/// necessarily next to another or to the use: the compiler interleaves several pairs, hoists the
+/// page out of the loop into a register of its own, and completes it where the table is read.
+fn reg_address(insns: &BTreeMap<u64, Insn>, at: u64, reg: u32, depth: u32) -> Option<u64> {
+    if depth == 0 {
+        return None;
+    }
+    let mut off: u64 = 0;
+    for k in 1..=32u64 {
+        let p = at.checked_sub(4 * k)?;
+        match insns.get(&p) {
+            Some(&Insn::Adrp { rd, imm }) if rd == reg => {
+                return Some((((p & !0xfff) as i64 + (imm << 12)) as u64).wrapping_add(off))
+            }
+            // `add x, x, #off` keeps the walk going: the page is further back.
+            Some(&Insn::AddSubImm { sub: false, setflags: false, shift, imm, rn, rd, .. })
+                if rd == reg =>
+            {
+                let add = imm << (12 * shift);
+                if rn == reg {
+                    off = off.wrapping_add(add);
+                    continue;
+                }
+                let base = reg_address(insns, p, rn, depth - 1)?;
+                return Some(base.wrapping_add(off).wrapping_add(add));
+            }
+            Some(i) if writes_gpr(i, reg) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The code addresses a jump table names, in order, stopping at the first word that is not one.
+///
+/// A table of handlers is dense: every entry past the last one is some other object, and a word of
+/// data that happens to be a code address would pull code nothing dispatches to into a region.
+fn table_entries(images: &[&Elf], insns: &BTreeMap<u64, Insn>, table: u64) -> Vec<u64> {
+    // An entry past the last of a table this size is the padding of something else.
+    const MOST: u64 = 1 << 12;
+    for image in images {
+        let mut out = Vec::new();
+        for k in 0..MOST {
+            let Some(bytes) = image.vaddr_bytes(table + 8 * k, 8) else { break };
+            let word = u64::from_le_bytes(bytes.try_into().unwrap());
+            let target = word.wrapping_add(image.bias);
+            if !insns.contains_key(&target) {
+                break;
+            }
+            out.push(target);
+        }
+        // One entry is a function pointer, which every indirect call already translates: a table is
+        // what more than one target in one place is.
+        if out.len() >= 2 {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// The computed-goto idiom: `ldr xN, [xT, xI, lsl #3]` and then `br xN`, where `xT` names a table of
+/// code addresses the image itself holds. An interpreter's bytecode dispatch and a dense `switch`
+/// both compile to it, and every step of one leaves the region to ask the dispatcher for a pc the
+/// table already named.
+fn dispatch_targets(insns: &BTreeMap<u64, Insn>, images: &[&Elf]) -> HashMap<u64, Vec<u64>> {
+    let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (&pc, insn) in insns {
+        let Insn::Br { rn } = *insn else { continue };
+        // The load that fills the register, with nothing in between that could have overwritten it.
+        let mut table: Option<u64> = None;
+        for k in 1..=24u64 {
+            let Some(&prev) = insns.get(&(pc - 4 * k)) else { break };
+            match prev {
+                Insn::LoadStore {
+                    size: 3,
+                    is_load: true,
+                    mode: LsMode::Register,
+                    offset: 0,
+                    rn: base,
+                    rt,
+                    ..
+                } if rt == rn => {
+                    table = reg_address(insns, pc - 4 * k, base, 3);
+                    break;
+                }
+                i if writes_gpr(&i, rn) => break,
+                _ => {}
+            }
+        }
+        let Some(table) = table else { continue };
+        let targets = table_entries(images, insns, table);
+        if !targets.is_empty() {
+            out.insert(pc, targets);
+        }
+    }
+    out
 }
 
 /// Every access shape, in the order `Access::index` numbers them.
@@ -1213,6 +1370,14 @@ fn emit_access_fn(
     id
 }
 
+/// Everything a module needs before its region bodies: the types, the two host imports and the
+/// helpers the bodies call. A page translated later repeats this exactly, so a function emitted in
+/// one module and a function emitted in the other see the same signatures and helper ids.
+struct Prelude {
+    ids: Ids,
+    ty_region: u32,
+}
+
 fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> Prelude {
     // A region takes the block to start at and hands back the next pc. A page module imports the
     // image's register file rather than defining one, since the two instances have to name the
@@ -1376,7 +1541,15 @@ pub fn translate(
     let mut stops: BTreeSet<u64> = BTreeSet::new();
     let mut category: BTreeMap<u64, u8> = BTreeMap::new();
     if !cfg.lazy {
-        let Site { insns, entries, pointer_entries, category: cat, sole_ref, pinned } = sites(&loaded);
+        let Site {
+            insns,
+            entries,
+            pointer_entries,
+            category: cat,
+            sole_ref,
+            pinned,
+            dispatch,
+        } = sites(&loaded);
         category = cat;
         let mut queue: VecDeque<u64> = VecDeque::new();
         for &e in entries.iter().chain(pointer_entries.iter()) {
@@ -1394,7 +1567,8 @@ pub fn translate(
             if region_index.contains_key(&start) {
                 continue;
             }
-            let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed, &inline);
+            let region =
+                discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed, &inline, &dispatch);
             if region.blocks.is_empty() {
                 continue;
             }
@@ -1412,6 +1586,8 @@ pub fn translate(
             return Err(format!("{} regions exceeds the dispatch table encoding", regions.len()));
         }
     }
+
+    let (map_base, map_bytes) = allocate_maps(&mut regions, cell_base);
 
     let stack_top = plan.stack_top;
     let stack_floor = plan.stack_floor;
@@ -1537,6 +1713,7 @@ pub fn translate(
     }
     push_sparse(&mut m, TABLE_BASE, &table_bytes);
     push_sparse(&mut m, plan.pte_base, &ptes);
+    push_sparse(&mut m, map_base, &map_bytes);
     if !stack_bytes.is_empty() {
         m.data.push((sp, stack_bytes));
     }
@@ -1573,6 +1750,7 @@ pub fn translate(
         interp_base,
         code_lo,
         code_hi,
+        maps: map_bytes.len() as u64,
         unsupported,
         wasm,
         chunks: plan.chunks,
@@ -1796,7 +1974,7 @@ fn split_region(region: Region) -> Vec<Region> {
         let take = REGION_BLOCKS_MAX.min(blocks.len());
         let rest = blocks.split_off(take);
         let index_of = blocks.iter().enumerate().map(|(i, b)| (b.addr, i)).collect();
-        chunks.push(Region { blocks, index_of });
+        chunks.push(Region { blocks, index_of, maps: HashMap::new() });
         blocks = rest;
     }
     chunks
@@ -1870,12 +2048,109 @@ impl Inliner<'_> {
     }
 }
 
+/// How wide one slot of a dispatch map is, and how few a map ever has: a 64-bit key, and the block
+/// of this region the key names. A key of zero is an empty slot, which no pc can be.
+const MAP_SLOT: u64 = 16;
+/// `MAP_SLOT` as the shift the lookup scales its slot by.
+const MAP_SHIFT: u32 = 4;
+const MAP_MIN_SLOTS: u64 = 8;
+/// The most a module's maps may take of the arena. A region whose map did not fit loses its lookup
+/// and keeps the dispatcher, which is what it had before.
+const MAP_BYTES_MAX: u64 = 4 << 20;
+
+/// The bytes the dispatch maps of these regions take, where each one goes, and the blob to push
+/// there.
+///
+/// A map holds the pc of every block of its region, and every `br` of that region reads it, so one
+/// copy per region answers a program's whole dispatch: an interpreter's two hundred and thirty
+/// sites all read the one table, and the map of the region that took the handlers in decides where
+/// each of them goes.
+///
+/// The maps grow down from the top of the arena while the link cells grow up from the bottom, and
+/// the cell base says how far up the cells have come: the host hands out cell bases in order, so the
+/// top of the arena holds the modules of this run and nothing else, and two modules never share a
+/// slot of it.
+fn allocate_maps(regions: &mut [Region], cell_base: u64) -> (u64, Vec<u8>) {
+    // One map per region, keyed on every block start it holds: an interpreter's computed goto lands
+    // on one of a few hundred handlers, all of them blocks of the one region that took them in, and
+    // the map answers every dispatch site of that region with the single copy.
+    let mut groups: Vec<(usize, Vec<u64>, Vec<u64>)> = Vec::new();
+    for (i, region) in regions.iter().enumerate() {
+        // A branch whose value is a block of its own region is the only thing this answers, and a
+        // region with one block has none.
+        if region.blocks.len() < 2 {
+            continue;
+        }
+        let brs: Vec<u64> = region
+            .blocks
+            .iter()
+            .flat_map(|b| b.insns.iter())
+            .filter(|(_, insn)| matches!(insn, Insn::Br { .. }))
+            .map(|(pc, _)| *pc)
+            .collect();
+        if brs.is_empty() {
+            continue;
+        }
+        let keys: Vec<u64> = region.blocks.iter().map(|b| b.addr).collect();
+        groups.push((i, brs, keys));
+    }
+    let slots_of = |count: usize| (count as u64 * 2).next_power_of_two().max(MAP_MIN_SLOTS);
+    let bytes_of = |ts: &Vec<u64>| slots_of(ts.len()) * MAP_SLOT;
+    let mut keep = groups.len();
+    let mut total: u64 = groups.iter().map(|(_, _, ts)| bytes_of(ts)).sum();
+    while total > MAP_BYTES_MAX && keep > 0 {
+        keep -= 1;
+        total -= bytes_of(&groups[keep].2);
+    }
+    groups.truncate(keep);
+    let used = cell_base - LINK_BASE;
+    let Some(top) = LINK_END.checked_sub(used + total).filter(|&t| t >= LINK_BASE) else {
+        return (0, Vec::new());
+    };
+    let mut blob = vec![0u8; total as usize];
+    let mut at = top;
+    let mut off = 0usize;
+    for (i, pcs, ts) in groups {
+        let slots = slots_of(ts.len());
+        let mask = (slots - 1) as u32;
+        for pc in pcs {
+            regions[i].maps.insert(pc, (at, mask));
+        }
+        for t in &ts {
+            let mut slot = (((*t >> 2) as u32) & mask) as usize;
+            loop {
+                let o = off + slot * MAP_SLOT as usize;
+                if blob[o..o + 8] == [0u8; 8] {
+                    blob[o..o + 8].copy_from_slice(&t.to_le_bytes());
+                    let block = regions[i].index_of[t] as u32;
+                    blob[o + 8..o + 12].copy_from_slice(&block.to_le_bytes());
+                    break;
+                }
+                slot = (slot + 1) & mask as usize;
+            }
+        }
+        at += slots * MAP_SLOT;
+        off += (slots * MAP_SLOT) as usize;
+    }
+    (top, blob)
+}
+
+/// How many guest instructions of jump-table targets a region may take into itself.
+///
+/// A site's table can name an interpreter's whole opcode set, and the code of one handler reaches
+/// the next table: absorbing them transitively puts an image in one page's translation, and an
+/// image the size of a language runtime then costs minutes to translate, for a fast path a fraction
+/// of the blocks were going to get anyway. Past the budget the rest of the targets stay regions of
+/// their own, and the lookup falls back to the dispatcher for the values it does not hold.
+const DISPATCH_INSNS_MAX: usize = 2048;
+
 fn discover_region(
     entry: u64,
     insns: &BTreeMap<u64, Insn>,
     is_stop: &dyn Fn(u64) -> bool,
     claimed: &BTreeSet<u64>,
     inline: &Inliner,
+    dispatch: &HashMap<u64, Vec<u64>>,
 ) -> Region {
     // Pass 1: find every block start. A block runs from its start to the first terminator, which
     // may pass over a later block's start; that is fine here because only terminators and their
@@ -1885,6 +2160,9 @@ fn discover_region(
     // goes without asking the dispatcher.
     let mut ret_of: HashMap<u64, u64> = HashMap::new();
     let mut worklist: Vec<(u64, Option<u64>)> = vec![(entry, None)];
+    // What a jump table has taken of the budget, and which starts came from one.
+    let mut absorbed = 0usize;
+    let mut from_table: BTreeSet<u64> = BTreeSet::new();
     while let Some((start, ret)) = worklist.pop() {
         if !starts.insert(start) {
             continue;
@@ -1899,6 +2177,9 @@ fn discover_region(
         let mut a = start;
         loop {
             let Some(&ins) = insns.get(&a) else { break };
+            if from_table.contains(&start) {
+                absorbed += 1;
+            }
             let here = a;
             a += 4;
             if !is_terminator(&ins) {
@@ -1914,7 +2195,21 @@ fn discover_region(
                     }
                 }
                 // blr is a call: its return address is the fallthrough, exactly like bl.
-                Insn::Br { .. } | Insn::Ret { .. } => {}
+                Insn::Ret { .. } => {}
+                // A `br` through a jump table the image holds names its targets: they are blocks of
+                // this region, so the step that follows is a branch inside wasm rather than a round
+                // trip through the dispatcher. A target another region already holds stays there,
+                // and the lookup falls back to the dispatcher for that value.
+                Insn::Br { .. } => {
+                    if absorbed <= DISPATCH_INSNS_MAX {
+                        for t in dispatch.get(&here).into_iter().flatten() {
+                            if insns.contains_key(t) && !claimed.contains(t) && !starts.contains(t) {
+                                from_table.insert(*t);
+                                worklist.push((*t, ret));
+                            }
+                        }
+                    }
+                }
                 Insn::Bl { offset } => {
                     if insns.contains_key(&a) {
                         succ.push((a, ret));
@@ -1976,7 +2271,7 @@ fn discover_region(
         blocks.insert(0, b);
     }
     let index_of = blocks.iter().enumerate().map(|(i, b)| (b.addr, i)).collect();
-    Region { blocks, index_of }
+    Region { blocks, index_of, maps: HashMap::new() }
 }
 
 // ---------------------------------------------------------------- initial stack
@@ -3085,6 +3380,9 @@ fn emit_regions(
             Ok((body, pcs, counted, found)) => {
                 bodies.push(body);
                 failed.push(false);
+                // A pc the poll hands the host can be resumed at, so every key of a map needs a
+                // dispatch slot of its own whether or not anything branches to it.
+                handed.extend(region.maps.keys().copied());
                 handed.extend(pcs);
                 exits += counted;
                 links.extend(found);
@@ -3291,6 +3589,12 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn emit(mut self) -> Result<(Func, BTreeSet<u64>, Vec<(u64, u64)>), String> {
+        // A dispatch the poll stops on leaves the region at one of these blocks, and only a slot of
+        // the dispatcher names a block that is not a region's first: which one it is is the runtime
+        // value, so every block gets the slot.
+        if !self.region.maps.is_empty() {
+            self.handed.extend(self.region.blocks.iter().map(|b| b.addr));
+        }
         let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
         self.f.lg(P_ENTRY);
@@ -3649,6 +3953,66 @@ impl<'a> RegionEmitter<'a> {
         self.bytes.control += self.f.body.len() - at;
     }
 
+    /// A `br` whose value is one of the blocks of this region is the branch it names, taken inside
+    /// wasm: an interpreter's computed goto names one of the handlers this region took in, and the
+    /// map says which block of the region that pc is. A value the map does not hold falls through to
+    /// the dispatcher, which is where the branch went before there was a map.
+    ///
+    /// The key is compared whole, so a table rewritten at run time, or a code the guest generated,
+    /// can only miss: the branch that is taken is the one the guest's value names.
+    fn emit_dispatch(&mut self, r: u32, base: u64, mask: u32) {
+        self.f.mark();
+        let at = self.f.body.len();
+        self.f.lg(r);
+        self.f.ls(L_T0);
+        self.f.lg(L_T0);
+        self.f.wrap_i64();
+        self.f.i32c(2);
+        self.f.op(I32_SHR_U);
+        self.f.i32c(mask as i32);
+        self.f.op(I32_AND);
+        self.f.i32c(MAP_SHIFT as i32);
+        self.f.op(I32_SHL);
+        self.f.i32c(base as i32);
+        self.f.op(I32_ADD);
+        self.f.ls(L_TI);
+        self.f.lg(L_TI);
+        self.f.mem(I64_LOAD, 3, 0);
+        self.f.lg(L_T0);
+        self.f.op(I64_EQ);
+        self.open_if();
+        self.f.lg(L_TI);
+        self.f.mem(I32_LOAD, 2, 8);
+        self.f.ls(L_PC);
+        // The budget a backward branch draws on: a dispatch loop is the one kind of loop that never
+        // reaches a branch of its own, and a thread that never hands the host back would keep the
+        // machine from switching to another one or delivering a signal.
+        self.f.lg(L_POLL);
+        self.f.i32c(1);
+        self.f.op(I32_SUB);
+        self.f.ls(L_POLL);
+        self.f.lg(L_POLL);
+        self.f.op(I32_EQZ);
+        self.open_if();
+        self.f.i32c(POLL_QUANTUM);
+        self.f.ls(L_POLL);
+        self.f.i32c(POLL_QUANTUM);
+        self.f.gs(self.ids.poll_counter);
+        self.f.call(self.ids.poll);
+        self.open_if();
+        self.f.i32c(SHADOW_RESUME as i32);
+        self.f.lg(L_T0);
+        self.f.mem(I64_STORE, 3, 0);
+        self.f.i64c(0);
+        self.f.op(RETURN);
+        self.close_if();
+        self.close_if();
+        let depth = self.open - 1;
+        self.f.br(depth);
+        self.close_if();
+        self.bytes.control += self.f.body.len() - at;
+    }
+
     fn emit_return_reg(&mut self, r: u32) {
         self.f.mark();
         let at = self.f.body.len();
@@ -3854,6 +4218,11 @@ impl<'a> RegionEmitter<'a> {
             Insn::Br { rn } | Insn::Ret { rn } => {
                 self.exits.ret += 1;
                 self.emit_return_inlined(rn);
+                if let Insn::Br { .. } = insn {
+                    if let Some(&(base, mask)) = self.region.maps.get(&addr) {
+                        self.emit_dispatch(rn, base, mask);
+                    }
+                }
                 self.emit_return_reg(rn)
             }
             Insn::Blr { rn } => {
@@ -8904,6 +9273,8 @@ pub struct PageOutput {
     pub wasm: Vec<u8>,
     pub regions: Vec<PageRegion>,
     pub links: Vec<(u64, u64)>,
+    /// The bytes of the arena this module's dispatch maps took.
+    pub maps: u64,
     pub unsupported: Vec<(u64, String)>,
 }
 
@@ -8948,7 +9319,7 @@ pub fn translate_page(
         if regions.iter().any(|r| r.blocks[0].addr == start) {
             continue;
         }
-        let region = discover_region(start, insns, &is_stop, &claimed, &inline);
+        let region = discover_region(start, insns, &is_stop, &claimed, &inline, &site.dispatch);
         if region.blocks.is_empty() {
             continue;
         }
@@ -8967,6 +9338,8 @@ pub fn translate_page(
     m.mem_imports = (0..plan.chunks)
         .map(|k| ("env".to_string(), if k == 0 { "mem".to_string() } else { format!("g{k}") }))
         .collect();
+    let (map_base, map_bytes) = allocate_maps(&mut regions, cell_base);
+    push_sparse(&mut m, map_base, &map_bytes);
     let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, true);
     let layout = Layout {
         bounds_check: cfg.bounds_check,
@@ -9015,5 +9388,5 @@ pub fn translate_page(
         out_regions.push(PageRegion { entry: region.blocks[0].addr, slots });
     }
     unsupported.sort();
-    Ok(PageOutput { wasm: m.encode(), regions: out_regions, links, unsupported })
+    Ok(PageOutput { wasm: m.encode(), regions: out_regions, links, maps: map_bytes.len() as u64, unsupported })
 }
