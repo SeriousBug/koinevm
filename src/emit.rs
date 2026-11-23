@@ -325,6 +325,10 @@ pub struct Config {
 struct Block {
     addr: u64,
     insns: Vec<(u64, Insn)>,
+    /// The pc this block returns to, when it is the body of a callee inlined at the one call site
+    /// that reaches it. A `ret` here compares x30 against it and branches straight back, instead of
+    /// handing the register file to the dispatcher and asking it for another region.
+    ret: Option<u64>,
 }
 
 struct Region {
@@ -650,6 +654,13 @@ pub struct Site {
     /// Why each entry point is one, as a `CAT_*`, for the slot the table gives it: a slot's own word
     /// says where its pc came from, so a finished run can be read back as a census.
     pub category: BTreeMap<u64, u8>,
+    /// Every address a branch or a call names, with the one instruction that names it, for the
+    /// addresses only one instruction names. A callee nothing else reaches is inlined into its
+    /// caller: with a single reference there is one copy of the code, no dispatch slot for the
+    /// entry, and a `bl` that is a branch into the callee's first block.
+    pub sole_ref: HashMap<u64, u64>,
+    /// Addresses that stay regions of their own however few references they have.
+    pub pinned: BTreeSet<u64>,
 }
 
 pub fn sites<'a>(images: &[&'a Elf]) -> Site {
@@ -743,7 +754,33 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
             }
         }
     }
-    Site { insns, entries, pointer_entries, category }
+    Site {
+        pinned: images.iter().map(|i| i.entry).collect(),
+        sole_ref: sole_reference(&insns),
+        insns,
+        entries,
+        pointer_entries,
+        category,
+    }
+}
+
+/// The addresses exactly one branch or call names, with that instruction.
+fn sole_reference(insns: &BTreeMap<u64, Insn>) -> HashMap<u64, u64> {
+    let mut count: HashMap<u64, (u32, u64)> = HashMap::new();
+    for (&addr, i) in insns {
+        let target = match *i {
+            Insn::B { offset }
+            | Insn::Bl { offset }
+            | Insn::BCond { offset, .. }
+            | Insn::Cbz { offset, .. }
+            | Insn::Tbz { offset, .. } => (addr as i64 + offset) as u64,
+            _ => continue,
+        };
+        let e = count.entry(target).or_insert((0, addr));
+        e.0 += 1;
+        e.1 = addr;
+    }
+    count.into_iter().filter(|(_, v)| v.0 == 1).map(|(k, v)| (k, v.1)).collect()
 }
 
 /// Instruction words and the addresses a region may start at, for a page of code that has no file
@@ -770,7 +807,14 @@ pub fn sites_of_code(at: u64, bytes: &[u8]) -> Site {
         }
     }
     let pointer_entries = pointer_entries(&insns);
-    Site { insns, entries, pointer_entries, category: BTreeMap::new() }
+    Site {
+        sole_ref: sole_reference(&insns),
+        pinned: BTreeSet::new(),
+        insns,
+        entries,
+        pointer_entries,
+        category: BTreeMap::new(),
+    }
 }
 
 /// Addresses that only a value reaches: built by `adrp` + `add`, inside the same instruction words.
@@ -1332,19 +1376,25 @@ pub fn translate(
     let mut stops: BTreeSet<u64> = BTreeSet::new();
     let mut category: BTreeMap<u64, u8> = BTreeMap::new();
     if !cfg.lazy {
-        let Site { insns, entries, pointer_entries, category: cat } = sites(&loaded);
+        let Site { insns, entries, pointer_entries, category: cat, sole_ref, pinned } = sites(&loaded);
         category = cat;
         let mut queue: VecDeque<u64> = VecDeque::new();
         for &e in entries.iter().chain(pointer_entries.iter()) {
             queue.push_back(e);
         }
         stops = entries.union(&pointer_entries).copied().collect();
+        let inline = Inliner {
+            insns: &insns,
+            sole_ref: &sole_ref,
+            pointer_entries: &pointer_entries,
+            pinned: &pinned,
+        };
         let mut claimed: BTreeSet<u64> = BTreeSet::new();
         while let Some(start) = queue.pop_front() {
             if region_index.contains_key(&start) {
                 continue;
             }
-            let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed);
+            let region = discover_region(start, &insns, &|pc| stops.contains(&pc), &claimed, &inline);
             if region.blocks.is_empty() {
                 continue;
             }
@@ -1752,24 +1802,99 @@ fn split_region(region: Region) -> Vec<Region> {
     chunks
 }
 
+/// What a region may take into itself: a callee that exactly one instruction reaches, and that is
+/// not an address the program has any other way to reach.
+pub struct Inliner<'a> {
+    pub insns: &'a BTreeMap<u64, Insn>,
+    pub sole_ref: &'a HashMap<u64, u64>,
+    pub pointer_entries: &'a BTreeSet<u64>,
+    pub pinned: &'a BTreeSet<u64>,
+}
+
+/// How many guest instructions of a callee a region may take into itself. A call to a helper of a
+/// few instructions pays the region exit and the dispatcher's lookup on every call, and the jump it
+/// becomes costs a fraction of that; a call to a function of a page's worth of code does not, and
+/// the region around it pays for the code it now holds, in what the engine compiles and in where the
+/// hot blocks end up.
+const INLINE_INSNS_MAX: usize = 64;
+
+impl Inliner<'_> {
+    fn can(&self, site: u64, target: u64) -> bool {
+        // One reference means one copy of the callee: no second region needs it, and no dispatch
+        // slot has to name the entry it no longer has. A callee the program reaches through a value
+        // keeps its own region, because nothing in the instruction stream says where the calls are.
+        self.sole_ref.get(&target) == Some(&site)
+            && self.insns.contains_key(&target)
+            && !self.pointer_entries.contains(&target)
+            && !self.pinned.contains(&target)
+            && self.small_enough(target)
+    }
+
+    fn small_enough(&self, entry: u64) -> bool {
+        let mut seen: Vec<u64> = Vec::new();
+        let mut work = vec![entry];
+        let mut count = 0usize;
+        while let Some(start) = work.pop() {
+            if seen.contains(&start) {
+                continue;
+            }
+            seen.push(start);
+            let mut a = start;
+            loop {
+                let Some(&ins) = self.insns.get(&a) else { break };
+                count += 1;
+                if count > INLINE_INSNS_MAX {
+                    return false;
+                }
+                a += 4;
+                match ins {
+                    Insn::B { offset } => {
+                        work.push(((a - 4) as i64 + offset) as u64);
+                        break;
+                    }
+                    Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+                        work.push(((a - 4) as i64 + offset) as u64);
+                        work.push(a);
+                        break;
+                    }
+                    Insn::Br { .. } | Insn::Ret { .. } => break,
+                    _ if is_terminator(&ins) => {
+                        work.push(a);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+}
+
 fn discover_region(
     entry: u64,
     insns: &BTreeMap<u64, Insn>,
     is_stop: &dyn Fn(u64) -> bool,
     claimed: &BTreeSet<u64>,
+    inline: &Inliner,
 ) -> Region {
     // Pass 1: find every block start. A block runs from its start to the first terminator, which
     // may pass over a later block's start; that is fine here because only terminators and their
     // targets matter. Pass 2 slices the blocks so that they are disjoint.
     let mut starts: BTreeSet<u64> = BTreeSet::new();
-    let mut worklist = vec![entry];
-    while let Some(start) = worklist.pop() {
+    // The return pc of the inlined callee each start is the body of, so a `ret` there knows where it
+    // goes without asking the dispatcher.
+    let mut ret_of: HashMap<u64, u64> = HashMap::new();
+    let mut worklist: Vec<(u64, Option<u64>)> = vec![(entry, None)];
+    while let Some((start, ret)) = worklist.pop() {
         if !starts.insert(start) {
             continue;
         }
         if start % 4 != 0 || !insns.contains_key(&start) {
             starts.remove(&start);
             continue;
+        }
+        if let Some(pc) = ret {
+            ret_of.insert(start, pc);
         }
         let mut a = start;
         loop {
@@ -1779,26 +1904,41 @@ fn discover_region(
             if !is_terminator(&ins) {
                 continue;
             }
-            let mut succ = Vec::new();
+            let mut succ: Vec<(u64, Option<u64>)> = Vec::new();
             match ins {
-                Insn::B { offset } => succ.push((here as i64 + offset) as u64),
+                Insn::B { offset } => succ.push(((here as i64 + offset) as u64, ret)),
                 Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
-                    succ.push((here as i64 + offset) as u64);
+                    succ.push(((here as i64 + offset) as u64, ret));
                     if insns.contains_key(&a) {
-                        succ.push(a);
+                        succ.push((a, ret));
                     }
                 }
                 // blr is a call: its return address is the fallthrough, exactly like bl.
                 Insn::Br { .. } | Insn::Ret { .. } => {}
+                Insn::Bl { offset } => {
+                    if insns.contains_key(&a) {
+                        succ.push((a, ret));
+                    }
+                    let t = (here as i64 + offset) as u64;
+                    // A call to this region's own entry is a recursion the return stack cannot hold
+                    // as a branch, so it stays a call.
+                    if t != entry && !claimed.contains(&t) && inline.can(here, t) {
+                        succ.push((t, Some(here + 4)));
+                    }
+                }
                 _ => {
                     if insns.contains_key(&a) {
-                        succ.push(a);
+                        succ.push((a, ret));
                     }
                 }
             }
-            for s in succ {
-                if (!is_stop(s) || s == entry) && !claimed.contains(&s) && !starts.contains(&s) {
-                    worklist.push(s);
+            for (s, c) in succ {
+                // A callee's entry is a stop - the call names it - and is entered all the same.
+                if (!is_stop(s) || s == entry || c.is_some())
+                    && !claimed.contains(&s)
+                    && !starts.contains(&s)
+                {
+                    worklist.push((s, c));
                 }
             }
             break;
@@ -1827,7 +1967,7 @@ fn discover_region(
             }
         }
         if !list.is_empty() {
-            blocks.push(Block { addr: start, insns: list });
+            blocks.push(Block { addr: start, insns: list, ret: ret_of.get(&start).copied() });
         }
     }
     blocks.sort_by_key(|b| b.addr);
@@ -3109,6 +3249,9 @@ struct RegionEmitter<'a> {
     /// Whether the instruction being emitted is a 64-bit vector form, whose destination keeps the
     /// upper half clear.
     narrow: bool,
+    /// Where a `ret` in the block being emitted goes when it is the body of a callee this region
+    /// inlined: the pc the caller of that callee continues at.
+    ret_pc: Option<u64>,
     /// Where each block's accesses sit in the trail.
     spans: Vec<(usize, usize)>,
 }
@@ -3142,6 +3285,7 @@ impl<'a> RegionEmitter<'a> {
             open: 0,
             cur_pc: 0,
             narrow: false,
+            ret_pc: None,
             spans: Vec::new(),
         }
     }
@@ -3218,6 +3362,7 @@ impl<'a> RegionEmitter<'a> {
     fn emit_block(&mut self, i: usize) -> Result<(), String> {
         let span_at = self.f.trail.len();
         let insns = self.region.blocks[i].insns.clone();
+        self.ret_pc = self.region.blocks[i].ret;
         let mut next = self.region.blocks[i].addr;
         for (addr, insn) in insns {
             next = addr + 4;
@@ -3481,6 +3626,29 @@ impl<'a> RegionEmitter<'a> {
         self.bytes.exit += self.f.body.len() - at;
     }
 
+    /// The return of an inlined callee: x30 still holds the pc the call site set, so a comparison
+    /// against it says whether this `ret` is that call coming back, and the branch is the one the
+    /// dispatcher would have made. Anything else - a restored x30, a resume in the middle of the
+    /// callee - falls through to the return that leaves the region.
+    fn emit_return_inlined(&mut self, r: u32) {
+        if r != 30 {
+            return;
+        }
+        let Some(pc) = self.ret_pc else { return };
+        if !self.region.index_of.contains_key(&pc) {
+            return;
+        }
+        self.f.mark();
+        let at = self.f.body.len();
+        self.f.lg(30);
+        self.f.i64c(pc as i64);
+        self.f.op(I64_EQ);
+        self.open_if();
+        self.emit_jump(pc);
+        self.close_if();
+        self.bytes.control += self.f.body.len() - at;
+    }
+
     fn emit_return_reg(&mut self, r: u32) {
         self.f.mark();
         let at = self.f.body.len();
@@ -3613,9 +3781,23 @@ impl<'a> RegionEmitter<'a> {
             Insn::Bl { offset } => {
                 let t = (addr as i64 + offset) as u64;
                 self.exits.call += 1;
+                // The return address keeps its dispatch slot even when the call is a branch: a `ret`
+                // whose x30 is not the one this site pushed has to reach it through the dispatcher.
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
+                // The callee is a block of this region, and it was this site that put it here: the
+                // call is the jump, and the callee's `ret` is the jump back. Nothing leaves wasm
+                // and no register moves.
+                let mine = self
+                    .region
+                    .index_of
+                    .get(&t)
+                    .is_some_and(|&i| self.region.blocks[i].ret == Some(addr + 4));
+                if mine && self.region.index_of.contains_key(&(addr + 4)) {
+                    self.emit_jump(t);
+                    return Ok(());
+                }
                 let capacity = ((LINK_END - self.layout.cell_base) / 4) as usize;
                 let cell = if self.next_cell < capacity {
                     let cell = self.layout.cell_base + 4 * self.next_cell as u64;
@@ -3671,6 +3853,7 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::Br { rn } | Insn::Ret { rn } => {
                 self.exits.ret += 1;
+                self.emit_return_inlined(rn);
                 self.emit_return_reg(rn)
             }
             Insn::Blr { rn } => {
@@ -8758,13 +8941,14 @@ pub fn translate_page(
         }
     }
 
+    let inline = Inliner { insns, sole_ref: &site.sole_ref, pointer_entries, pinned: &site.pinned };
     let mut regions: Vec<Region> = Vec::new();
     let mut claimed: BTreeSet<u64> = BTreeSet::new();
     for start in starts {
         if regions.iter().any(|r| r.blocks[0].addr == start) {
             continue;
         }
-        let region = discover_region(start, insns, &is_stop, &claimed);
+        let region = discover_region(start, insns, &is_stop, &claimed, &inline);
         if region.blocks.is_empty() {
             continue;
         }
@@ -8797,6 +8981,15 @@ pub fn translate_page(
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();
+    if std::env::var("KOINEVM_DUMP_REGIONS").is_ok() {
+        for (i, r) in regions.iter().enumerate() {
+            eprintln!("page region {i} entry 0x{:x}", r.blocks[0].addr);
+            for (bi, b) in r.blocks.iter().enumerate() {
+                let end = b.insns.last().map(|x| x.0).unwrap_or(b.addr);
+                eprintln!("  block {bi}: 0x{:x}..0x{:x} ret {:?} ({} insns)", b.addr, end, b.ret, b.insns.len());
+            }
+        }
+    }
     let (bodies, failed, handed, links) =
         emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "page");
     let mut out_regions = Vec::new();
