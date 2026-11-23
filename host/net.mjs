@@ -208,8 +208,12 @@ export function errnoOf(error) {
   }
 }
 
+/// `KOINEVM_TRACE_SOCKETS` read once: the socket path runs for every packet, and a `process.env`
+/// getter costs more than the check it guards.
+const TRACE_SOCKETS = Boolean(process.env.KOINEVM_TRACE_SOCKETS);
+
 function trace(text) {
-  if (process.env.KOINEVM_TRACE_SOCKETS) console.error(`sockets: ${text}`);
+  if (TRACE_SOCKETS) console.error(`sockets: ${text}`);
 }
 
 /// The sockets of one session: a fork shares this, because a socket description is shared between

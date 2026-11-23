@@ -64,6 +64,16 @@ const CLONE_VFORK = 0x4000;
 const CLONE_THREAD = 0x10000;
 const WNOHANG = 1;
 
+// The switches the guest's own path reads. `process.env.X` is a native getter that costs more than
+// the syscall it guards, so each one is read once, when this module loads.
+const TRACE_SYSCALLS = Boolean(process.env.KOINEVM_TRACE_SYSCALLS);
+const TRACE_POLL = Boolean(process.env.KOINEVM_TRACE_POLL);
+const TRACE_SOCKETS = Boolean(process.env.KOINEVM_TRACE_SOCKETS);
+const TRACE_MISSING = Boolean(process.env.KOINEVM_SYSCALLS);
+/// The syscall a frame dump is printed for: `KOINEVM_TRACE_FRAMES` names one number, and zero is
+/// every syscall not asked about.
+const TRACE_FRAMES = Number(process.env.KOINEVM_TRACE_FRAMES || 0);
+
 /// An argument as a printable string, when it points at one: a trace of a path-walking program is
 /// unreadable without the paths.
 function traceArg(k, v) {
@@ -193,7 +203,9 @@ export class Kernel {
     /// but a program that drops privileges has to see the drop when it looks, which is what makes
     /// a package manager's own sandbox work rather than argue with it.
     this.ids = { uid: 0, euid: 0, gid: 0, egid: 0, groups: [0] };
-    this.table = new Map();
+    /// One entry per syscall number, dense from zero: the number arrives as a 32-bit index and the
+    /// lookup is the array's own.
+    this.table = [];
     /// The CPU this process has used. The process owns it rather than this kernel: an exec builds a
     /// new kernel, and the time the program before it spent is still the process's.
     this.usage = options.usage ?? new Usage();
@@ -314,15 +326,17 @@ export class Kernel {
   }
 
   on(nr, fn) {
-    this.table.set(nr, fn);
+    this.table[nr] = fn;
   }
 
+  /// An errno as x0. A handler that answers inside wasm returns the value itself, because a pair
+  /// would be an array allocated per syscall that the caller reads once and drops.
   fail(no) {
-    return [-BigInt(no), 0];
+    return -BigInt(no);
   }
 
   call(nr, a0, a1, a2, a3, a4, a5) {
-    if (process.env.KOINEVM_TRACE_SYSCALLS) {
+    if (TRACE_SYSCALLS) {
       // An argument that points at a printable string is shown as one, because a path is what
       // makes a trace of a program like `dpkg` readable.
       const args = [a0, a1, a2, a3, a4, a5]
@@ -334,19 +348,40 @@ export class Kernel {
         .join(", ");
       console.error(`syscall ${syscallName(nr)}(${args}) pid ${this.pid}`);
     }
-    const fn = this.table.get(Number(nr));
+    if (nr === TRACE_FRAMES && this.frameDumps < 4) {
+      this.frameDumps = (this.frameDumps ?? 0) + 1;
+      const word = (at) => {
+        const bytes = this.read(at, 8);
+        return bytes === null ? 0 : Number(bytes.readBigUInt64LE(0));
+      };
+      const where = (at) => {
+        const img = this.space.imageOf(at);
+        return img ? `${img.host.split("/").pop()}+0x${(at - img.base).toString(16)}` : `0x${at.toString(16)}`;
+      };
+      const chain = [`lr=${where(word(30 * 8))}`, `pc=${where(word(0x108))}`];
+      let fp = word(29 * 8);
+      for (let depth = 1; depth < 12; depth++) {
+        if (fp <= 0x1000) break;
+        const next = word(fp);
+        const ret = word(fp + 8);
+        chain.push(`#${depth} ${where(ret)}`);
+        if (next <= fp) break;
+        fp = next;
+      }
+      console.error(`frames for syscall ${Number(nr)}: ${chain.join(" ")}`);
+    }
+    const fn = this.table[nr];
     if (!fn) {
-      const n = Number(nr);
-      if (!this.missing.has(n)) {
-        this.missing.add(n);
-        if (process.env.KOINEVM_SYSCALLS) console.error(`unimplemented syscall ${syscallName(n)}`);
+      if (!this.missing.has(nr)) {
+        this.missing.add(nr);
+        if (TRACE_MISSING) console.error(`unimplemented syscall ${syscallName(nr)}`);
       }
       return this.fail(ENOSYS);
     }
     const answer = fn(this, a0, a1, a2, a3, a4, a5);
     if (!Array.isArray(answer)) return answer;
     // A read or a write would drown the trace, and its answer is the count it already reported.
-    if (process.env.KOINEVM_TRACE_SYSCALLS && Number(nr) !== 63 && Number(nr) !== 64) {
+    if (TRACE_SYSCALLS && nr !== 63 && nr !== 64) {
       console.error(`  -> ${BigInt.asIntN(64, answer[0])}`);
     }
     return answer;
@@ -390,7 +425,7 @@ export class Kernel {
         // to find out whether the code it is running came from a library.
         name: contents ? k.files.nameOf(Number(fd)) : null,
       });
-      if (process.env.KOINEVM_TRACE_SYSCALLS)
+      if (TRACE_SYSCALLS)
         console.error(
           `  mmap at=0x${BigInt(at).toString(16)} len=0x${Number(len).toString(16)} prot=${Number(prot)} ` +
             `flags=0x${Number(flags).toString(16)} fd=${Number(fd)} off=0x${Number(off).toString(16)} ` +
@@ -566,7 +601,7 @@ export class Kernel {
 
   registerFiles() {
     this.on(56, (k, dirfd, path, flags, mode) => {
-      if (process.env.KOINEVM_TRACE_SYSCALLS) console.error(`  openat ${k.str(path)}`);
+      if (TRACE_SYSCALLS) console.error(`  openat ${k.str(path)}`);
       const fd = k.files.open(k.str(path), Number(flags), Number(mode), Number(dirfd));
       return [BigInt(fd), 0];
     });
@@ -710,10 +745,10 @@ export class Kernel {
         return k.done(k.recvInto(Number(fd), k.addr(buf), Number(count), 0, 0, 0));
       }
       const n = Math.min(Number(count), 0x7ffff000);
-      if (process.env.KOINEVM_TRACE_SYSCALLS)
+      if (TRACE_SYSCALLS)
         console.error(`  read fd=${Number(fd)} at 0x${BigInt.asUintN(64, buf).toString(16)} n=${n}`);
       const { ask, answer } = k.readInto(Number(fd), [{ at: k.addr(buf), len: n }]);
-      if (process.env.KOINEVM_TRACE_SYSCALLS) console.error(`  read fd=${Number(fd)} n=${n} -> ${answer}`);
+      if (TRACE_SYSCALLS) console.error(`  read fd=${Number(fd)} n=${n} -> ${answer}`);
       return ask ? k.ask(ask) : k.done(answer);
     });
 
@@ -798,11 +833,11 @@ export class Kernel {
         const len = Number(k.u64(entry + 8));
         const bytes = k.read(at, len);
         if (bytes === null) {
-          if (process.env.KOINEVM_TRACE_SYSCALLS)
+          if (TRACE_SYSCALLS)
             console.error(`  writev fd=${Number(fd)} iov[${i}] at=0x${at.toString(16)} len=${len} unreachable`);
           return k.fail(EFAULT);
         }
-        if (process.env.KOINEVM_TRACE_SYSCALLS)
+        if (TRACE_SYSCALLS)
           console.error(`  writev fd=${Number(fd)} ${JSON.stringify(Buffer.from(bytes).toString("latin1"))}`);
         const wrote = writeBytes(k, Number(fd), Buffer.from(bytes));
         if (typeof wrote === "number" && wrote < 0) return [BigInt(wrote), 0];
@@ -944,7 +979,7 @@ export class Kernel {
       const cloexec = (Number(flags) & 0x80000) !== 0;
       const [read, write] = k.files.pipe(cloexec);
       const ok = k.put32(fds, read) && k.put32(k.addr(fds) + 4, write);
-      if (process.env.KOINEVM_TRACE_SYSCALLS) console.error(`  pipe2 fds=${read},${write} ok=${ok}`);
+      if (TRACE_SYSCALLS) console.error(`  pipe2 fds=${read},${write} ok=${ok}`);
       if (!ok) return k.fail(EFAULT);
       return [0n, 0];
     });
@@ -1164,7 +1199,7 @@ export class Kernel {
       if (interest.events & EPOLLONESHOT) interest.live = false;
       if (out.length >= maxevents) break;
     }
-    if (process.env.KOINEVM_TRACE_POLL && out.length) {
+    if (TRACE_POLL && out.length) {
       const kinds = out.map((e) => `${e.fd}:${this.files.get(e.fd)?.kind ?? "?"}@${e.events}`).join(" ");
       console.error(`epoll ${epfd} ready ${kinds}`);
     }
@@ -1227,7 +1262,7 @@ export class Kernel {
       if (!k.files.get(target)) return k.fail(EBADF);
       const want = k.epollEvent(event);
       if (want === null) return k.fail(EFAULT);
-      if (process.env.KOINEVM_TRACE_POLL) {
+      if (TRACE_POLL) {
         console.error(`epoll ${ep} add ${target} (${k.files.get(target)?.kind}) events ${want.events.toString(16)} data ${want.data}`);
       }
       interests.set(target, { events: want.events, data: want.data, live: true, sent: -1 });
@@ -1802,7 +1837,7 @@ export class Kernel {
       const timeout = k.timespecMs(tmo);
       if (timeout === null) return k.fail(EINVAL);
       const ready = k.pollOnce(at, n);
-      if (process.env.KOINEVM_TRACE_SOCKETS) {
+      if (TRACE_SOCKETS) {
         console.error(`sockets: poll n=${n} timeout=${timeout} ready=${ready}`);
       }
       if (ready > 0) return [BigInt(ready), 0];
@@ -2364,7 +2399,7 @@ export class Kernel {
 export { EFAULT, ENOMEM, EINVAL };
 
 function trace(text) {
-  if (process.env.KOINEVM_TRACE_SOCKETS) console.error(`sockets: ${text}`);
+  if (TRACE_SOCKETS) console.error(`sockets: ${text}`);
 }
 
 /// A guest `char *const argv[]`: every string up to the null terminator.

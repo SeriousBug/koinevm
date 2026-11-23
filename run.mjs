@@ -19,6 +19,13 @@ if (!wasmPath) {
 const meta = JSON.parse(fs.readFileSync(`${wasmPath}.json`, "utf8"));
 const bytes = fs.readFileSync(wasmPath);
 
+// `process.env.X` is a native getter and costs more than the syscall the switch guards, so every
+// switch the guest's own path reads is read once, here.
+const TRACE_WRITES = Boolean(process.env.KOINEVM_TRACE_WRITES);
+const TRACE_SYSCALLS = Boolean(process.env.KOINEVM_TRACE_SYSCALLS);
+const TRACE_PRINT = Boolean(process.env.KOINEVM_TRACE_PRINT);
+const FAULT_BACKTRACE = Boolean(process.env.KOINEVM_FAULT_BACKTRACE);
+
 let memory = null;
 let kernel = null;
 
@@ -360,7 +367,7 @@ function trace2(pc, sp) {
     );
   }
   watch(at);
-  if (!process.env.KOINEVM_TRACE_PRINT) return;
+  if (!TRACE_PRINT) return;
   const view = new DataView(memory.buffer);
   const regs = traceRegs.map((r) => `x${r}=0x${view.getBigUint64(r * 8, true).toString(16)}`);
   const nzcv = view.getBigUint64(0x100, true);
@@ -373,33 +380,48 @@ const chain = new Set((process.env.KOINEVM_TRACE_SYSCALL_CHAIN || "").split(",")
 // The three calls the guest makes into the host, bound to one process: a fork has its own memory
 // and its own kernel, and the same module bytes instantiated a second time.
 function makeImports(proc) {
+  // A syscall's answer is two wasm results, so JS has to hand back two values and the only way is
+  // an array. One array per process, written and returned again: nothing here holds it past the
+  // return, and a syscall cannot be re-entered while it runs.
+  const pair = [0n, 0];
   return {
     syscall: (nr, a0, a1, a2, a3, a4, a5) => {
       enter(proc);
-      if (process.env.KOINEVM_TRACE_WRITES && Number(nr) === 64) {
+      if (TRACE_WRITES && nr === 64) {
         const bytes = kernel.read(a1, Number(a2));
         const hex = bytes ? Buffer.from(bytes).toString("hex") : "?";
         const text = bytes ? JSON.stringify(Buffer.from(bytes).toString("latin1")) : "";
         console.error(`write fd=${a0} n=${a2} ${hex} ${text}`);
       }
-      if (process.env.KOINEVM_TRACE_SYSCALLS) {
+      if (TRACE_SYSCALLS) {
         const view = new DataView(memory.buffer);
         const pc = Number(view.getBigUint64(0xf8 + 16, true));
         const args = [a0, a1, a2, a3, a4, a5].map((v) => `0x${BigInt(v).toString(16)}`).join(" ");
         console.error(`syscall ${nr} from ${where(pc)}: ${args}`);
         // The pc is inside a library that the guest called, so the chain is what names the caller.
-        if (chain.has(Number(nr))) console.error(backtrace());
+        if (chain.has(nr)) console.error(backtrace());
       }
-      const mark = proc.usage.mark();
+      // No clock here: what the kernel does for the guest is charged once, by the scheduler, and a
+      // syscall answered inside wasm never leaves the run the whole of which is already charged.
       const answer = kernel.call(nr, a0, a1, a2, a3, a4, a5);
-      // A syscall is the kernel's work on the guest's behalf, so the time inside it is its system
-      // time. The run brackets it with the same clock and takes it back off the user time.
-      proc.usage.charge(mark);
-      if (Array.isArray(answer)) return [answer[0], answer[1]];
+      // A BigInt is an answer the wasm can use as x0, and it arrives without an allocation: most
+      // handlers return one.
+      if (typeof answer === "bigint") {
+        pair[0] = answer;
+        pair[1] = 0;
+        return pair;
+      }
+      if (Array.isArray(answer)) {
+        pair[0] = answer[0];
+        pair[1] = answer[1];
+        return pair;
+      }
       // The host has to act, which it cannot do from inside this call: the run returns and the
       // scheduler resumes it with x0 holding the answer.
       kernel.pending = answer.host;
-      return [0n, 1];
+      pair[0] = 0n;
+      pair[1] = 1;
+      return pair;
     },
     poll: () => {
       enter(proc);
@@ -436,7 +458,7 @@ function makeImports(proc) {
       enter(proc);
       const fault = faultOf(Number(kind));
       if (!fault) trap(kind, addr, at);
-      if (process.env.KOINEVM_FAULT_BACKTRACE) {
+      if (FAULT_BACKTRACE) {
         console.error(`fault ${fault.what} at 0x${BigInt.asUintN(64, addr).toString(16)}`);
         const regs = new DataView(memory.buffer);
         const line = [];

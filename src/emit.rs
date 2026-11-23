@@ -159,6 +159,10 @@ pub const CAT_NAMES: [&str; 9] = [
     "page target",
     "page other",
 ];
+/// The conventions a module and this host share that are not visible in the module's own types: the
+/// shape of the import that carries a syscall, and what the entry points mean. A module from another
+/// build of the translator holds the older ones, and a cached one has to be refused rather than run.
+pub const ABI: u32 = 2;
 /// How far a slot index is shifted to get its address, which the dispatcher does in a wasm shift.
 pub const TABLE_SLOT_SHIFT: u32 = 4;
 /// Bits of the payload the block index takes, below the region. A region is emitted in pieces of at
@@ -1187,7 +1191,9 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         }
     }
     let ty_region = m.ty(vec![I32], vec![I64]);
-    let ty_syscall = m.ty(vec![I64; 7], vec![I64, I32]);
+    // The number is x8 cut to the 32 bits a syscall number fits in, so the host reads it as the
+    // array index it is rather than converting an i64 per call.
+    let ty_syscall = m.ty(vec![I32, I64, I64, I64, I64, I64, I64], vec![I64, I32]);
     let ty_trap = m.ty(vec![I32, I64, I32], vec![]);
     let ty_ii_i64 = m.ty(vec![I64, I64], vec![I64]);
     let ty_i_i64 = m.ty(vec![I64], vec![I64]);
@@ -3689,6 +3695,7 @@ impl<'a> RegionEmitter<'a> {
                 self.f.i64c((addr + 4) as i64);
                 self.f.mem(I64_STORE, 3, 0);
                 self.f.lg(8);
+                self.f.wrap_i64();
                 for i in 0..6u32 {
                     self.f.lg(i);
                 }

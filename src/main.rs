@@ -194,7 +194,7 @@ fn place(
         concat!(
             "{{\"entry\":{},\"sp\":{},\"mem_pages\":{},\"chunks\":{},\"code_lo\":{},\"code_hi\":{},",
             "\"pte_base\":{},\"table_base\":{},\"table_mask\":{},\"table_at\":{},\"table_live\":{},",
-            "\"block_bits\":{},",
+            "\"block_bits\":{},\"abi\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
             "\"stack_floor\":{},\"stack_top\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
             "\"pages\":[{}],\"links\":[{}],\"images\":[{}],\"track_slots\":{},\"slot_categories\":[{}]}}\n"
@@ -211,6 +211,7 @@ fn place(
         emit::TABLE_AT,
         res.map.table_live,
         emit::BLOCK_BITS,
+        emit::ABI,
         res.map.heap_base,
         res.map.heap_limit,
         res.map.mmap_base,

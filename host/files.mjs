@@ -8,6 +8,12 @@ import { randomFillSync } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+// The switches a read, a write or a poll of a pipe reads. `process.env.X` is a native getter that
+// costs more than the check it guards, so each one is read once, when this module loads.
+const TRACE_FDS = Boolean(process.env.KOINEVM_TRACE_FDS);
+const TRACE_POLL = Boolean(process.env.KOINEVM_TRACE_POLL);
+const TRACE_PIPES = Boolean(process.env.KOINEVM_TRACE_PIPES);
+
 export const ENOENT = 2;
 export const EBADF = 9;
 export const EACCES = 13;
@@ -527,7 +533,7 @@ export class Files {
 
   /// What the descriptor table did, for a run that has to explain a pipe that never closes.
   note(text, desc) {
-    if (!process.env.KOINEVM_TRACE_FDS) return;
+    if (!TRACE_FDS) return;
     const ends = desc && desc.readers !== undefined ? ` r=${desc.readers} w=${desc.writers}` : "";
     console.error(`fds: ${this.pid}: ${text}${ends}`);
   }
@@ -955,7 +961,7 @@ export class Files {
       if (len < 8) return -EINVAL;
       const desc = entry.desc;
       if (desc.value === 0n) return desc.nonblock ? -EAGAIN : WOULD_BLOCK;
-      if (process.env.KOINEVM_TRACE_POLL) console.error(`eventfd read -> ${desc.value}`);
+      if (TRACE_POLL) console.error(`eventfd read -> ${desc.value}`);
       const out = Buffer.alloc(8);
       if (desc.semaphore) {
         out.writeBigUInt64LE(1n, 0);
@@ -1110,7 +1116,7 @@ export class Files {
       if (desc.readers === 0) return -EPIPE;
       desc.data = desc.data.length ? Buffer.concat([desc.data, data]) : Buffer.from(data);
       this.note(`write ${data.length} into pipe ${desc.id} (r=${desc.readers} w=${desc.writers})`, desc);
-      if (process.env.KOINEVM_TRACE_PIPES) {
+      if (TRACE_PIPES) {
         const head = Buffer.from(data.subarray(0, 16)).toString("latin1");
         console.error(`  pipe ${desc.id}: +${data.length} bytes ${JSON.stringify(head)}`);
       }
@@ -1124,7 +1130,7 @@ export class Files {
       // time ever reaches.
       if (add > 0xffffffffffffffffn - desc.value) return -EAGAIN;
       desc.value += add;
-      if (process.env.KOINEVM_TRACE_POLL) console.error(`eventfd write ${add} -> ${desc.value}`);
+      if (TRACE_POLL) console.error(`eventfd write ${add} -> ${desc.value}`);
       return 8;
     }
     // A pty is one terminal: what the master is given is what the slave reads, and what the slave

@@ -40,6 +40,8 @@ const TABLE_ARENA_END = LINK_BASE;
 /// Bits of a dispatch word's payload the block index takes, and therefore the bits a region slot has
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
+/// The conventions this host shares with a module besides the table's: `ABI` in src/emit.rs.
+const ABI = 2;
 /// Where a slot's category and used flag sit in its pad word: `SLOT_CATEGORY` in src/emit.rs.
 const SLOT_CATEGORY = 4;
 const SLOT_USED = 5;
@@ -200,11 +202,12 @@ export class Mach {
     // A dispatch word is packed by a convention the translator and this host both hold, and a module
     // from a build that held a different one misreads every entry it holds: a cached module from an
     // older build is stale, and saying so is better than running it.
-    if (meta.block_bits !== BLOCK_BITS || meta.table_at === undefined) {
+    if (meta.block_bits !== BLOCK_BITS || meta.table_at === undefined || meta.abi !== ABI) {
       throw new Error(
-        `the module was translated with ${meta.block_bits} block bits in a dispatch word and no ` +
-          `table address, this host reads ${BLOCK_BITS}: it is from another build, and has to be ` +
-          `translated again`,
+        `the module was translated with ${meta.block_bits} block bits in a dispatch word, ` +
+          `table address ${meta.table_at} and abi ${meta.abi}, this host reads ${BLOCK_BITS}, ` +
+          `a table address and abi ${ABI}: it is from another build, and has to be translated ` +
+          `again`,
       );
     }
     this.instance = instance;
