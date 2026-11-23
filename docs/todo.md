@@ -4,26 +4,19 @@ Working notes, newest first. Each entry says what, why, and what would show it w
 
 ## Link static edges, and stop hashing on every transfer
 
-**State.** Implemented once, measured, and reverted (commit `118cb80`, reverted in `d49f525`). It
-worked: a static call went from 23.10 to 8.44 ns/op on the 50M-call loop, with the indirect case and
-CPython unchanged because both are `blr`. Two things stopped it.
+**State.** Landed. A static call went from 23.78 to 8.05 ns/op on the 50M-call loop; the indirect
+case (24.80) and CPython are unchanged, because both are `blr`. Two things had to be fixed first, and
+neither was caused by linking:
 
-The acceptance case is now written and failing: `tests/smc.c` grew a same-page scenario, where the
-caller and the patched callee are translated into the same module. With linking in, that scenario
-returns the old code after the page is rewritten. The separate-page scenario passes, because
-dropping the caller's module hides the hole; when caller and callee share a module, a linked cell
-survives the write, or a dispatch entry does, and the old bytes keep running. Recording, per module, the pages it holds and dropping every module that covers the range was
-tried; it is in the tree and the same-page case still fails, so a module's coverage is not the
-only way a stale entry survives. The next place to look is a second translation of the same page
-under a different entry, whose dispatch entries are not the ones being cleared.
+- a page module is dropped by the pages it holds, not by the pc in its cache key (`7eaedba`), because
+  a region runs past the page it was asked about;
+- `mprotect` no longer clears `PTE.TRANSLATED` when it withholds write. A page that went back to
+  read-only and was then made writable had no translation to forget, so it ran the bytes it had
+  replaced. That is the same-page self-modifying case, now a scenario in `tests/guest/smc.c`.
 
-The second thing is that a one-entry payload cache in the dispatcher, tried on top, traps with
-`table index is out of bounds` on the `blr` workload, so the cache as built reads a payload that
-belongs to no live slot. It was not kept.
-
-So the order is: make invalidation complete first — every cell and every dispatch entry that any
-live module owns, by block and not by key — and only then re-land the link cells. That is the
-"record what a module covers" item below, and it is now the blocker rather than an optimisation.
+The one-entry dispatch cache tried on top of this still traps with `table index is out of bounds` on
+the `blr` workload: it must be reading a payload no live slot owns. That is the next thing to fix,
+and the only work left before the indirect path can move at all.
 
 **What.** A `bl` whose target is known at translation time should reach it without the dispatcher:
 one cell per call site, holding where the target is, filled in when that target is installed and
