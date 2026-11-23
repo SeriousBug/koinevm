@@ -120,9 +120,8 @@ A rebuild from the live entries also mends a probe chain that `clearDispatch` cu
 slot, and a key that had probed past it is then unreachable, which costs a page translation rather
 than a wrong answer. `KOINEVM_TRACE_TABLE=1` prints each growth.
 
-The arena ends at the link-cell arena (0x3e00_0000), below `MMAP_BASE` (0x4000_0000), so 2^24 slots
-of 16 bytes is the largest table there is, and the arena is inside the first 4 GiB memory, which every
-module carries whatever else it does.
+The arena ends at `MMAP_BASE` (0x4000_0000), so 2^25 slots of 16 bytes is the largest table there is,
+and the arena is inside the first 4 GiB memory, which every module carries whatever else it does.
 
 ## What a pc without a slot costs
 

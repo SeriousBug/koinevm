@@ -47,7 +47,6 @@ pub mod op {
     pub const RETURN: u8 = 0x0f;
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
-    pub const RETURN_CALL_INDIRECT: u8 = 0x13;
     pub const DROP: u8 = 0x1a;
     pub const SELECT: u8 = 0x1b;
     pub const LOCAL_GET: u8 = 0x20;
@@ -600,25 +599,10 @@ impl Func {
         }
     }
     pub fn lt(&mut self, i: u32) -> &mut Self {
-        let i = match self.regs {
-            Some(r) if i < r.registers => panic!("a register global has no tee instruction"),
-            Some(r) => i - r.locals,
-            None => i,
-        };
-        let at = self.body.len();
-        self.idx(op::LOCAL_TEE, i);
-        self.scratch_bytes += self.body.len() - at;
-        self.count_local(i, self.body.len() - at);
-        self
+        self.idx(op::LOCAL_TEE, i)
     }
     pub fn call(&mut self, f: u32) -> &mut Self {
         self.idx(op::CALL, f)
-    }
-    pub fn return_call_indirect(&mut self, ty: u32, table: u32) -> &mut Self {
-        self.body.push(op::RETURN_CALL_INDIRECT);
-        uleb(&mut self.body, ty as u64);
-        uleb(&mut self.body, table as u64);
-        self
     }
     pub fn block(&mut self) -> &mut Self {
         self.body.push(op::BLOCK);
@@ -732,8 +716,6 @@ pub struct Module {
     pub imports: Vec<Import>,
     pub funcs: Vec<Func>,
     pub table_min: u32,
-    /// A page imports the image's region table: its link cells name slots in that same table.
-    pub table_import: Option<(String, String)>,
     /// Present when the host grows the table at run time to add translated code.
     pub table_max: Option<u32>,
     pub elems: Vec<(u32, Vec<u32>)>,
@@ -763,7 +745,6 @@ impl Module {
             imports: Vec::new(),
             funcs: Vec::new(),
             table_min: 0,
-            table_import: None,
             table_max: None,
             elems: Vec::new(),
             exports: Vec::new(),
@@ -837,10 +818,7 @@ impl Module {
         Self::section(&mut out, 1, &s);
         done!("types", a);
 
-        let n_imports = self.imports.len()
-            + self.global_imports.len()
-            + self.mem_imports.len()
-            + usize::from(self.table_import.is_some());
+        let n_imports = self.imports.len() + self.global_imports.len() + self.mem_imports.len();
         if n_imports > 0 {
             let mut s = Vec::new();
             uleb(&mut s, n_imports as u64);
@@ -851,16 +829,6 @@ impl Module {
                 s.extend_from_slice(im.name.as_bytes());
                 s.push(0x00);
                 uleb(&mut s, im.ty as u64);
-            }
-            if let Some((module, name)) = &self.table_import {
-                uleb(&mut s, module.len() as u64);
-                s.extend_from_slice(module.as_bytes());
-                uleb(&mut s, name.len() as u64);
-                s.extend_from_slice(name.as_bytes());
-                s.push(0x01);
-                s.push(0x70);
-                s.push(0x00);
-                uleb(&mut s, 0);
             }
             for (module, name, ty, mutable) in &self.global_imports {
                 uleb(&mut s, module.len() as u64);

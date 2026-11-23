@@ -149,7 +149,6 @@ fn place(
     rootfs: &Option<String>,
     interp_path: Option<&str>,
     interp_base: u64,
-    cell_base: u64,
 ) -> Result<Placed, String> {
     // The image the guest names, and the loader it asks for, as the files in the tree hold them:
     // `dpkg` runs programs through the alternatives links, which are the tree's own.
@@ -169,13 +168,7 @@ fn place(
             Some(load_image(&resolved, Some(interp_base))?)
         }
     };
-    let res = emit::translate(
-        emit::Images { main: &main, interp: interp.as_ref() },
-        cfg,
-        argv,
-        envp,
-        cell_base,
-    )?;
+    let res = emit::translate(emit::Images { main: &main, interp: interp.as_ref() }, cfg, argv, envp)?;
     // The images placed here, so the host can translate a page of one that a run reaches after the
     // scan is over: a jump table names code nothing in the image branches to.
     let images: Vec<String> = std::iter::once((main_host.clone(), &main))
@@ -197,7 +190,7 @@ fn place(
             "\"block_bits\":{},",
             "\"heap_base\":{},\"heap_limit\":{},\"mmap_base\":{},",
             "\"stack_floor\":{},\"stack_top\":{},\"bounds\":{},\"trace\":{},\"trace_loops\":{},",
-            "\"pages\":[{}],\"links\":[{}],\"images\":[{}],\"track_slots\":{},\"slot_categories\":[{}]}}\n"
+            "\"pages\":[{}],\"images\":[{}],\"track_slots\":{},\"slot_categories\":[{}]}}\n"
         ),
         res.entry,
         res.sp,
@@ -222,11 +215,6 @@ fn place(
         res.pages
             .iter()
             .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
-        res.links
-            .iter()
-            .map(|(cell, target)| format!("[{cell},{target}]"))
             .collect::<Vec<_>>()
             .join(","),
         images.join(","),
@@ -391,16 +379,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 lazy: true,
             };
             let started = std::time::Instant::now();
-            let placed = place(
-                path,
-                &cfg,
-                &argv,
-                &envp,
-                &rootfs,
-                interp_path.as_deref(),
-                interp_base,
-                emit::LINK_BASE,
-            )?;
+            let placed = place(path, &cfg, &argv, &envp, &rootfs, interp_path.as_deref(), interp_base)?;
             let elapsed = started.elapsed();
 
             std::fs::write(&out_path, &placed.output.wasm).map_err(|e| format!("{out_path}: {e}"))?;
@@ -434,8 +413,8 @@ fn run(args: &[String]) -> Result<(), String> {
             // a time and gets a module that joins the image already running.
             //
             //   cfg bounds=check|trust trace=0|1 mem-pages=N rootfs=<dir>
-            //   page <elf> <base-hex> <address-hex> <cell-base-hex> [page-bytes-hex]
-            //   image <elf> <output> <cell-base-hex> <nargv> <hex>... <nenv> <hex>...
+            //   page <elf> <base-hex> <address-hex>
+            //   image <elf> <nargv> <hex>... <nenv> <hex>...
             //
             // A page answer is one JSON object on one line, with the module in hex. An image answer
             // is the whole program, which is what `execve` needs: it replaces the address space.
@@ -495,11 +474,6 @@ fn run(args: &[String]) -> Result<(), String> {
                                 .map_err(|_| "bad base")?;
                             let at = u64::from_str_radix(req.get(3).ok_or("page needs an address")?, 16)
                                 .map_err(|_| "bad address")?;
-                            let cell_base = u64::from_str_radix(
-                                req.get(4).ok_or("page needs a link-cell base")?,
-                                16,
-                            )
-                            .map_err(|_| "bad link-cell base")?;
                             // A page the guest has written to is translated from the bytes it
                             // holds now: the file says what the loader put there, and the guest has
                             // moved past that. Those bytes are not cached, because the next write
@@ -508,9 +482,9 @@ fn run(args: &[String]) -> Result<(), String> {
                                 // A page the guest wrote where no file is mapped, which is what a
                                 // program's own JIT does: the address space owes it code translated
                                 // from the bytes it left there, and there is nothing else to go on.
-                                let bytes = unhex(req.get(5).ok_or("a page with no image needs bytes")?)?;
+                                let bytes = unhex(req.get(4).ok_or("a page with no image needs bytes")?)?;
                                 let site = emit::sites_of_code(at, &bytes);
-                                let res = emit::translate_page(&site, at, &cfg, cell_base)?;
+                                let res = emit::translate_page(&site, at, &cfg)?;
                                 let regions: Vec<String> = res
                                     .regions
                                     .iter()
@@ -527,11 +501,6 @@ fn run(args: &[String]) -> Result<(), String> {
                                         )
                                     })
                                     .collect();
-                                let links: Vec<String> = res
-                                    .links
-                                    .iter()
-                                    .map(|(cell, target)| format!("[{cell},{target}]"))
-                                    .collect();
                                 let gaps: Vec<String> = res
                                     .unsupported
                                     .iter()
@@ -545,16 +514,15 @@ fn run(args: &[String]) -> Result<(), String> {
                                     })
                                     .collect();
                                 let head = format!(
-                                    "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
+                                    "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"unsupported\":[{}]}}",
                                     res.wasm.len(),
                                     regions.join(","),
-                                    links.join(","),
                                     gaps.join(",")
                                 );
                                 return Ok((head, res.wasm));
                             }
                             let mut fresh: Option<elf::Elf> = None;
-                            if let Some(hex) = req.get(5) {
+                            if let Some(hex) = req.get(4) {
                                 let mut image = load_image(&path, Some(base))?;
                                 patch_page(&mut image, at, hex)?;
                                 fresh = Some(image);
@@ -562,7 +530,7 @@ fn run(args: &[String]) -> Result<(), String> {
                             let (res, image) = match &fresh {
                                 Some(image) => {
                                     let site = emit::sites(&[image]);
-                                    (emit::translate_page(&site, at, &cfg, cell_base)?, image)
+                                    (emit::translate_page(&site, at, &cfg)?, image)
                                 }
                                 None => {
                                     if !cache.contains_key(&(path.clone(), base)) {
@@ -571,7 +539,7 @@ fn run(args: &[String]) -> Result<(), String> {
                                         cache.insert((path.clone(), base), (image, site));
                                     }
                                     let (image, site) = &cache[&(path.clone(), base)];
-                                    (emit::translate_page(site, at, &cfg, cell_base)?, image)
+                                    (emit::translate_page(site, at, &cfg)?, image)
                                 }
                             };
                             let regions: Vec<String> = res
@@ -585,11 +553,6 @@ fn run(args: &[String]) -> Result<(), String> {
                                         .collect();
                                     format!("{{\"entry\":{},\"slots\":[{}]}}", r.entry, slots.join(","))
                                 })
-                                .collect();
-                            let links: Vec<String> = res
-                                .links
-                                .iter()
-                                .map(|(cell, target)| format!("[{cell},{target}]"))
                                 .collect();
                             // A gap is an address in the address space, which is what the host has
                             // in hand: naming the file and the offset into it is its job.
@@ -605,10 +568,9 @@ fn run(args: &[String]) -> Result<(), String> {
                                 })
                                 .collect();
                             let head = format!(
-                                "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"links\":[{}],\"unsupported\":[{}]}}",
+                                "{{\"ok\":true,\"bytes\":{},\"regions\":[{}],\"unsupported\":[{}]}}",
                                 res.wasm.len(),
                                 regions.join(","),
-                                links.join(","),
                                 gaps.join(",")
                             );
                             Ok((head, res.wasm))
@@ -630,24 +592,18 @@ fn run(args: &[String]) -> Result<(), String> {
                             // is a quarter of a gigabyte of wasm, and a line of hex that long does
                             // not fit in a JavaScript string.
                             let out = req.get(2).ok_or("image needs an output path")?;
-                            let cell_base = u64::from_str_radix(
-                                req.get(3).ok_or("image needs a link-cell base")?,
-                                16,
-                            )
-                            .map_err(|_| "bad link-cell base")?;
                             let count = |at: usize, what: &str| -> Result<usize, String> {
                                 req.get(at)
                                     .ok_or_else(|| format!("image needs {what} count"))?
                                     .parse()
                                     .map_err(|_| format!("bad {what} count"))
                             };
-                            let nargv = count(4, "argument")?;
-                            let (argv, at) = strings(&req, 5, nargv)?;
+                            let nargv = count(3, "argument")?;
+                            let (argv, at) = strings(&req, 4, nargv)?;
                             let nenv = count(at, "environment")?;
                             let (envp, _) = strings(&req, at + 1, nenv)?;
-                            let placed = place(
-                                &path, &cfg, &argv, &envp, &rootfs, None, emit::INTERP_BASE, cell_base,
-                            )?;
+                            let placed =
+                                place(&path, &cfg, &argv, &envp, &rootfs, None, emit::INTERP_BASE)?;
                             std::fs::write(out, &placed.output.wasm).map_err(|e| e.to_string())?;
                             Ok(format!("{{\"ok\":true,\"meta\":{}}}", placed.meta.trim_end()))
                         })();
@@ -739,7 +695,6 @@ fn run(args: &[String]) -> Result<(), String> {
                 &cfg,
                 &[],
                 &[],
-                emit::LINK_BASE,
             )?;
             let images = [Some(&main), interp.as_ref()];
             // One row per (image, word, reason), so that a sweep can add paths up by encoding or by

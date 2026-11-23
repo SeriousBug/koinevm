@@ -8,10 +8,9 @@
 //!   function per region, one nested `block` per guest block, a `br_table` on a local pc. Direct
 //!   branches inside a region are plain `br`s; everything else returns the next pc to the
 //!   dispatcher, which indexes a guest-PC-keyed table of region functions.
-//! * Calls, returns and computed jumps keep wasm stack depth constant: a static call tail-calls its
-//!   cached target, and everything else returns the next pc to the dispatcher. Guest recursion is
-//!   bounded by the guest stack in linear memory, as a kernel bounds it, and indirect control flow
-//!   needs no special case.
+//! * Calls, returns and computed jumps all go through the dispatcher, so wasm stack depth is
+//!   constant: guest recursion is bounded by the guest stack in linear memory, as a kernel bounds
+//!   it, and computed jumps and tail calls need no special case.
 //! * Guest addresses are linear-memory offsets. With `bounds_check` on, every access compares the
 //!   full 64-bit address against the memory size, so an address above 4 GiB traps instead of
 //!   silently aliasing low memory.
@@ -113,8 +112,7 @@ pub const ID_AA64ISAR0_VALUE: u64 = 0;
 //   0x00000000  control block: register shadow, trace ring
 //   0x00001000  soft page table, one byte per 4 KiB page (1 MiB, covers 4 GiB)
 //   0x00400000  images: non-PIE ET_EXEC link here, PIE and shared objects are placed here
-//   0x20000000  dispatch table arena (480 MiB)
-//   0x3e000000  static-call link cells (32 MiB, ending where `mmap` begins)
+//   0x20000000  dispatch table arena (512 MiB, ending where `mmap` begins)
 //   ...         heap grows up from the end of the images, mmap areas grow down from the stack
 //   mem_size - stack reserve - 4 KiB   stack, growing down
 /// One PTE byte per 4 KiB page.
@@ -170,13 +168,8 @@ pub const BLOCK_MASK: u32 = (1 << BLOCK_BITS) - 1;
 /// being resized the moment it jumps into glibc: the host grows it either way, so this is a floor on
 /// how often that happens rather than on what the image may contain.
 pub const TABLE_MIN_SLOTS: u64 = 1 << 14;
-/// Static-call cells take the top of the old dispatch arena. Their payloads index the process's own
-/// wasm table, so the host allocates a fresh range for each module and never shares one between two
-/// modules in the same address space.
-pub const LINK_BASE: u64 = 0x3e00_0000;
-pub const LINK_END: u64 = MMAP_BASE;
-/// The most the table may hold, below the link-cell arena.
-pub const TABLE_MAX_SLOTS: u64 = (LINK_BASE - TABLE_BASE) / TABLE_SLOT;
+/// The most the table may hold: the whole arena, from `TABLE_BASE` up to where `mmap` starts.
+pub const TABLE_MAX_SLOTS: u64 = (MMAP_BASE - TABLE_BASE) / TABLE_SLOT;
 /// Where the table's base and its slot mask sit, as two words, for the lookup to read before it
 /// probes. The host grows the table while the guest is stopped and doubling moves it, so neither can
 /// be a constant in the code the dispatcher runs.
@@ -332,7 +325,6 @@ pub struct Stats {
 
 pub struct Output {
     pub wasm: Vec<u8>,
-    pub links: Vec<(u64, u64)>,
     pub entry: u64,
     pub sp: u64,
     pub mem_pages: u32,
@@ -1296,11 +1288,7 @@ pub fn translate(
     cfg: &Config,
     argv: &[Vec<u8>],
     envp: &[Vec<u8>],
-    cell_base: u64,
 ) -> Result<Output, String> {
-    if cell_base < LINK_BASE || cell_base > LINK_END || cell_base % 4 != 0 {
-        return Err(format!("link-cell base 0x{cell_base:x} is outside the arena"));
-    }
     let elf = images.main;
     let ranges = elf.instruction_ranges();
     if ranges.is_empty() {
@@ -1422,7 +1410,6 @@ pub fn translate(
         allow_undefined: cfg.allow_undefined,
         track_slots: cfg.track_slots,
         mem_size,
-        cell_base,
         chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
@@ -1438,8 +1425,8 @@ pub fn translate(
     }
     let mut instructions = 0usize;
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed, links) = if cfg.lazy {
-        (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new())
+    let (bodies, failed, handed) = if cfg.lazy {
+        (Vec::new(), Vec::new(), BTreeSet::new())
     } else {
         emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "module")
     };
@@ -1499,7 +1486,6 @@ pub fn translate(
     pages.dedup();
     Ok(Output {
         pages,
-        links,
         entry,
         sp,
         mem_pages: cfg.mem_pages,
@@ -1540,7 +1526,6 @@ struct Layout {
     allow_undefined: bool,
     track_slots: bool,
     mem_size: u64,
-    cell_base: u64,
     /// How many 4 GiB memories the guest's address space is carved into: one means every access is
     /// inline, and more mean the ones above the first go through a helper.
     chunks: u32,
@@ -2830,25 +2815,22 @@ fn region_body(
     ids: &Ids,
     unsupported: &mut Vec<(u64, String)>,
     bytes: &mut Bytes,
-    next_cell: usize,
-) -> Result<(Func, BTreeSet<u64>, Exits, Vec<(u64, u64)>), String> {
+) -> Result<(Func, BTreeSet<u64>, Exits), String> {
     let mut first = Vec::new();
     let mut exits = Exits::default();
-    match RegionEmitter::new(region, layout, ids, &mut first, &mut exits, bytes, next_cell).emit() {
-        Ok((body, pcs, links)) => {
+    match RegionEmitter::new(region, layout, ids, &mut first, &mut exits, bytes).emit() {
+        Ok((body, pcs)) => {
             unsupported.extend(first);
-            Ok((body, pcs, exits, links))
+            Ok((body, pcs, exits))
         }
         Err(_) if !layout.allow_undefined => {
             let lenient = Layout { allow_undefined: true, ..*layout };
             let mut second = Vec::new();
             let mut exits = Exits::default();
-            match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits, bytes, next_cell)
-                .emit()
-            {
-                Ok((body, pcs, links)) => {
+            match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits, bytes).emit() {
+                Ok((body, pcs)) => {
                     unsupported.extend(second);
-                    Ok((body, pcs, exits, links))
+                    Ok((body, pcs, exits))
                 }
                 Err(e) => {
                     unsupported.extend(second);
@@ -2888,22 +2870,20 @@ fn emit_regions(
     ty_region: u32,
     unsupported: &mut Vec<(u64, String)>,
     what: &str,
-) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>, Vec<(u64, u64)>) {
+) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>) {
     let mut bodies = Vec::with_capacity(regions.len());
     let mut failed = Vec::with_capacity(regions.len());
     let mut handed = BTreeSet::new();
-    let mut links = Vec::new();
     let mut exits = Exits::default();
     let mut bytes = Bytes { report: std::env::var_os("KOINEVM_BYTES").is_some(), ..Bytes::default() };
     for region in regions {
         let entry = region.blocks[0].addr;
-        match region_body(region, layout, ids, unsupported, &mut bytes, links.len()) {
-            Ok((body, pcs, counted, found)) => {
+        match region_body(region, layout, ids, unsupported, &mut bytes) {
+            Ok((body, pcs, counted)) => {
                 bodies.push(body);
                 failed.push(false);
                 handed.extend(pcs);
                 exits += counted;
-                links.extend(found);
             }
             Err(e) => {
                 unsupported.push((entry, e));
@@ -2918,7 +2898,7 @@ fn emit_regions(
     if bytes.report {
         bytes.print(what);
     }
-    (bodies, failed, handed, links)
+    (bodies, failed, handed)
 }
 
 /// The address an instruction sits at is the key its refusal is recorded under, so the message
@@ -3056,8 +3036,6 @@ struct RegionEmitter<'a> {
     /// Every pc this region hands the dispatcher: what it returns, and the return addresses a `ret`
     /// produces. Each one needs a dispatch slot, and a block that is not here needs none.
     handed: BTreeSet<u64>,
-    links: Vec<(u64, u64)>,
-    next_cell: usize,
     exits: &'a mut Exits,
     bytes: &'a mut Bytes,
     open: u32,
@@ -3077,7 +3055,6 @@ impl<'a> RegionEmitter<'a> {
         unsupported: &'a mut Vec<(u64, String)>,
         exits: &'a mut Exits,
         bytes: &'a mut Bytes,
-        next_cell: usize,
     ) -> Self {
         let mut f = Func::new(ids.ty_region);
         f.locals = vec![
@@ -3091,8 +3068,6 @@ impl<'a> RegionEmitter<'a> {
             ids,
             unsupported,
             handed: BTreeSet::new(),
-            links: Vec::new(),
-            next_cell,
             exits,
             bytes,
             open: 0,
@@ -3102,7 +3077,7 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
-    fn emit(mut self) -> Result<(Func, BTreeSet<u64>, Vec<(u64, u64)>), String> {
+    fn emit(mut self) -> Result<(Func, BTreeSet<u64>), String> {
         let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
         self.f.lg(P_ENTRY);
@@ -3168,7 +3143,7 @@ impl<'a> RegionEmitter<'a> {
         for (i, n) in self.f.local_bytes.iter().enumerate() {
             self.bytes.by_local[i] += n;
         }
-        Ok((self.f, self.handed, self.links))
+        Ok((self.f, self.handed))
     }
 
     fn emit_block(&mut self, i: usize) -> Result<(), String> {
@@ -3400,33 +3375,6 @@ impl<'a> RegionEmitter<'a> {
         self.f.gs(self.ids.poll_counter);
     }
 
-    fn emit_static_call(&mut self, target: u64, cell: Option<u64>) {
-        let Some(cell) = cell else {
-            self.emit_return_const(target);
-            return;
-        };
-        self.f.i32c(cell as i32);
-        self.f.mem(I32_LOAD, 2, 0);
-        self.f.lt(L_TI);
-        self.f.op(I32_EQZ);
-        self.open_if();
-        self.emit_return_const(target);
-        self.close_if();
-
-        self.f.mark();
-        self.f.lg(L_TI);
-        self.f.i32c(BLOCK_MASK as i32);
-        self.f.op(I32_AND);
-        self.f.lg(L_TI);
-        self.f.i32c(BLOCK_BITS as i32);
-        self.f.op(I32_SHR_U);
-        self.f.i32c(1);
-        self.f.op(I32_SUB);
-        self.keep_budget();
-        self.f.return_call_indirect(self.ids.ty_region, 0);
-        self.links.push((cell, target));
-    }
-
     fn emit_return_const(&mut self, target: u64) {
         self.f.mark();
         self.handed.insert(target);
@@ -3572,15 +3520,7 @@ impl<'a> RegionEmitter<'a> {
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
-                let capacity = ((LINK_END - self.layout.cell_base) / 4) as usize;
-                let cell = if self.next_cell < capacity {
-                    let cell = self.layout.cell_base + 4 * self.next_cell as u64;
-                    self.next_cell += 1;
-                    Some(cell)
-                } else {
-                    None
-                };
-                self.emit_static_call(t, cell);
+                self.emit_return_const(t);
             }
             Insn::BCond { cond, offset } => {
                 let t = (addr as i64 + offset) as u64;
@@ -8675,7 +8615,6 @@ pub struct PageRegion {
 pub struct PageOutput {
     pub wasm: Vec<u8>,
     pub regions: Vec<PageRegion>,
-    pub links: Vec<(u64, u64)>,
     pub unsupported: Vec<(u64, String)>,
 }
 
@@ -8687,11 +8626,7 @@ pub fn translate_page(
     site: &Site,
     at: u64,
     cfg: &Config,
-    cell_base: u64,
 ) -> Result<PageOutput, String> {
-    if cell_base < LINK_BASE || cell_base > LINK_END || cell_base % 4 != 0 {
-        return Err(format!("link-cell base 0x{cell_base:x} is outside the arena"));
-    }
     let page = at & !0xfff;
     let insns = &site.insns;
     let entries = &site.entries;
@@ -8733,7 +8668,6 @@ pub fn translate_page(
     }
 
     let mut m = Module::new();
-    m.table_import = Some(("env".to_string(), "tbl".to_string()));
     let plan = plan(cfg)?;
     m.mem_imports = (0..plan.chunks)
         .map(|k| ("env".to_string(), if k == 0 { "mem".to_string() } else { format!("g{k}") }))
@@ -8747,12 +8681,11 @@ pub fn translate_page(
         allow_undefined: cfg.allow_undefined,
         track_slots: cfg.track_slots,
         mem_size: plan.mem_size,
-        cell_base,
         chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed, links) =
+    let (bodies, failed, handed) =
         emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "page");
     let mut out_regions = Vec::new();
     for (i, (region, body)) in regions.iter().zip(bodies).enumerate() {
@@ -8777,5 +8710,5 @@ pub fn translate_page(
         out_regions.push(PageRegion { entry: region.blocks[0].addr, slots });
     }
     unsupported.sort();
-    Ok(PageOutput { wasm: m.encode(), regions: out_regions, links, unsupported })
+    Ok(PageOutput { wasm: m.encode(), regions: out_regions, unsupported })
 }
