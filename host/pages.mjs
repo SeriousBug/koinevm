@@ -31,8 +31,12 @@ const ACCESS_HELPERS = 23;
 const REG_INT = 33;
 const REG_VEC = 32;
 const TABLE_SLOT = 16;
-/// Where the dispatch arena ends, which is where `mmap` begins: `MMAP_BASE` in src/emit.rs.
-const TABLE_ARENA_END = 0x4000_0000;
+/// Static-call cells occupy the top of the old dispatch arena: `LINK_BASE` and `LINK_END` in
+/// src/emit.rs.
+const LINK_BASE = 0x3e00_0000;
+const LINK_END = 0x4000_0000;
+/// Where the dispatch arena ends: `TABLE_MAX_SLOTS` in src/emit.rs leaves the cell range untouched.
+const TABLE_ARENA_END = LINK_BASE;
 /// Bits of a dispatch word's payload the block index takes, and therefore the bits a region slot has
 /// above it: `BLOCK_BITS` in src/emit.rs.
 const BLOCK_BITS = 12;
@@ -73,6 +77,8 @@ export class Translator {
     this.expect = 0;
     this.head = null;
     this.dead = null;
+    this.cellTail = LINK_BASE;
+    this.pageQueue = Promise.resolve();
     this.child.stdout.on("data", (chunk) => {
       this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
       this.pump();
@@ -140,7 +146,28 @@ export class Translator {
     // No image is a page the guest generated: the bytes it holds are the whole of what there is.
     const from = image || "-";
     const where = image ? base.toString(16) : "0";
-    return this.ask(`page ${from} ${where} ${at.toString(16)}${tail}`);
+    // Cell addresses are baked into the module, so requests share neither a range nor an allocation
+    // in progress. The answer says how much of the arena its call sites actually used.
+    const run = async () => {
+      const cellBase = this.cellTail;
+      const answer = await this.ask(
+        `page ${from} ${where} ${at.toString(16)} ${cellBase.toString(16)}${tail}`,
+      );
+      if (answer.ok) {
+        const cells = answer.links?.length ?? 0;
+        if (this.cellTail + cells * 4 > LINK_END) {
+          return { ok: false, error: "link-cell arena exhausted" };
+        }
+        this.cellTail += cells * 4;
+      }
+      return answer;
+    };
+    const result = this.pageQueue.then(run);
+    this.pageQueue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
   }
 
   /// A whole image, which is what `execve` needs: the program, its loader, and the stack built for
@@ -150,7 +177,9 @@ export class Translator {
     const hex = (bytes) => (bytes.length ? Buffer.from(bytes).toString("hex") : "-");
     const args = [...argv.map(hex), String(envp.length), ...envp.map(hex)].join(" ");
     const out = join(tmpdir(), `koinevm-image-${process.pid}-${(imageSerial += 1)}.wasm`);
-    const answer = await this.ask(`image ${path} ${out} ${argv.length} ${args}`);
+    const answer = await this.ask(
+      `image ${path} ${out} ${this.cellTail.toString(16)} ${argv.length} ${args}`,
+    );
     if (!answer.ok) return answer;
     try {
       answer.wasm = readFileSync(out);
@@ -207,7 +236,10 @@ export class Mach {
     /// translation each: `KOINEVM_CENSUS` prints it, and it is the price of a table that only holds
     /// the pcs its code hands over.
     this.misses = 0;
+    this.links = new Map();
     this.reload(Number(meta.table_live ?? 0));
+    this.rememberLinks(meta.links);
+    this.refreshLinks(meta.links);
   }
 
   /// Take the table the guest's memory holds: the translation left one, a fork's child inherited its
@@ -221,6 +253,8 @@ export class Mach {
 
   /// The table a fork's child needs: the same slots holding regions that write to its own memory.
   adopt(lineage, parent) {
+    // A fork's cells arrive with its copied memory. Their payloads still work because the child's
+    // table is a copy with the same lineage slots, filled here with the child's own region functions.
     this.lineage = lineage;
     this.growTo(lineage.slots);
     for (const [key, page] of parent.pageInstances) {
@@ -235,7 +269,7 @@ export class Mach {
     // helpers, which is why it carries none of its own: an arm per chunk in each of twenty-three
     // functions is most of a page module's bytes at a big address space, and it is dead code in
     // every page whose code stays below the first memory.
-    const env = { ...this.imports, mem: this.kernel.space.memories[0] };
+    const env = { ...this.imports, mem: this.kernel.space.memories[0], tbl: this.table };
     // The guest's register file is the image's globals, and a page module names the same ones:
     // both instances have to see one set of registers for control to cross between them. v128
     // globals pass between instances but not through JS, which is why they are never read here.
@@ -264,6 +298,7 @@ export class Mach {
       for (const [, block] of region.slots) pages.add(block & ~0xfff);
     }
     this.covers.set(key, pages);
+    this.rememberLinks(source.links);
     return inst;
   }
 
@@ -347,16 +382,46 @@ export class Mach {
     return tag === BigInt(want) ? this.view.getUint32(addr, true) : 0;
   }
 
+  rememberLinks(links = []) {
+    for (const [cell, target] of links) {
+      let cells = this.links.get(target);
+      if (!cells) this.links.set(target, (cells = new Set()));
+      cells.add(cell);
+    }
+  }
+
+  forgetLinks(links = []) {
+    for (const [cell, target] of links) {
+      const cells = this.links.get(target);
+      if (!cells) continue;
+      cells.delete(cell);
+      if (cells.size === 0) this.links.delete(target);
+    }
+  }
+
+  patchLinks(pc, payload) {
+    for (const cell of this.links.get(pc) ?? []) this.view.setUint32(cell, payload, true);
+  }
+
+  refreshLinks(links = []) {
+    for (const [, target] of links) this.patchLinks(target, this.lookup(target));
+  }
+
   dispatch(pc, slot, block, category) {
     // A translation fills the table to half when it is built, and three quarters is where the probes
     // it saves cost more than the copy that avoids them.
     if ((this.live + 1) * 4 > this.slots * 3) this.grow();
     const { addr, tag, want } = this.probe(pc);
-    if (tag === BigInt(want)) return; // another page already claimed this address
-    this.view.setUint32(addr, (((slot + 1) << BLOCK_BITS) | block) >>> 0, true);
+    if (tag === BigInt(want)) {
+      this.patchLinks(pc, this.view.getUint32(addr, true));
+      return; // another page already claimed this address
+    }
+    const payload = (((slot + 1) << BLOCK_BITS) | block) >>> 0;
+    this.view.setUint32(addr, payload, true);
     this.view.setUint8(addr + SLOT_CATEGORY, category ?? CAT_PAGE_OTHER);
     this.view.setBigUint64(addr + 8, BigInt(want), true);
     this.live += 1;
+    this.patchLinks(pc, payload);
     if (process.env.KOINEVM_DISPATCH_PC && pc === Number(process.env.KOINEVM_DISPATCH_PC)) {
       console.error(`dispatch 0x${pc.toString(16)} -> slot 0x${slot.toString(16)} block ${block}`);
     }
@@ -451,6 +516,11 @@ export class Mach {
     // translator listed, and the ones this host dispatched. Walking every four-byte slot the range
     // covers would be a billion probes to find the handful of blocks that were in it.
     this.markPatched(lo, hi);
+    // No stale tail call may survive the dispatch entries it bypasses.
+    for (const [target, cells] of this.links) {
+      if (target < lo || target >= hi) continue;
+      for (const cell of cells) this.view.setUint32(cell, 0, true);
+    }
     const space = this.kernel.space;
     for (let p = Math.floor(lo / 0x1000); p < Math.ceil(hi / 0x1000); p++) {
       space.ptes[p] &= ~PTE.TRANSLATED;
@@ -480,6 +550,7 @@ export class Mach {
         for (const region of page.source.regions) {
           for (const [, block] of region.slots) this.clearDispatch(block);
         }
+        this.forgetLinks(page.source.links);
         this.pageInstances.delete(key);
       }
       this.covers.delete(key);
@@ -527,7 +598,12 @@ export class Mach {
       } catch (e) {
         throw new Error(`the page at ${where(pc)} does not validate: ${e.message}`);
       }
-      page = { module, regions: answer.regions, unsupported: answer.unsupported };
+      page = {
+        module,
+        regions: answer.regions,
+        links: answer.links ?? [],
+        unsupported: answer.unsupported,
+      };
       if (!patched) pageModules.set(key, page);
       // A refusal costs an instruction, so a guest that meets one traps there and the run stops.
       // What the log is for is knowing which are met at all: `KOINEVM_LOG_GAPS=1` leaves the pages
@@ -587,6 +663,7 @@ export class Mach {
         this.dispatch(at, base + i, b, b === 0 ? entry : CAT_PAGE_OTHER);
       }
     }
+    this.refreshLinks(page.links);
     T.push(performance.now());
     if (!this.hasDispatch(pc)) {
       throw new Error(`translated 0x${pc.toString(16)} but no block starts there`);
