@@ -546,10 +546,13 @@ export class Mach {
     // translator listed, and the ones this host dispatched. Walking every four-byte slot the range
     // covers would be a billion probes to find the handful of blocks that were in it.
     this.markPatched(lo, hi);
-    // No stale tail call may survive the dispatch entries it bypasses.
-    for (const [target, cells] of this.links) {
-      if (target < lo || target >= hi) continue;
-      for (const cell of cells) this.view.setUint32(cell, 0, true);
+    // No stale tail call may survive the dispatch entries it bypasses. An indirect call site keeps
+    // the last target it found, and its payload names a table slot the host may hand to another
+    // region, so every cell goes rather than the ones a translation listed: a site whose cell is
+    // zeroed falls back to the probe, which is correct whatever the slot means now.
+    const cellTop = this.translator.cellTail;
+    if (cellTop > LINK_BASE) {
+      this.view.set(new Uint8Array(this.memory.buffer, LINK_BASE, cellTop - LINK_BASE), 0);
     }
     const space = this.kernel.space;
     for (let p = Math.floor(lo / 0x1000); p < Math.ceil(hi / 0x1000); p++) {

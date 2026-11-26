@@ -4291,7 +4291,49 @@ impl<'a> RegionEmitter<'a> {
     /// back in. A pc no slot names leaves wasm as it did. A `ret` gets no such lookup: every return
     /// site would carry the probe, and that many more bytes cost a program that returns more than it
     /// calls through a pointer.
-    fn emit_indirect_target(&mut self, r: u32) {
+    /// Four cells of the link arena, rounded up so the 64-bit key of an indirect site starts on an
+    /// eight-byte boundary.
+    fn alloc_cells(&mut self, cells: usize) -> Option<u64> {
+        self.next_cell = (self.next_cell + 3) & !3;
+        let room = self.layout.map_top.saturating_sub(self.layout.cell_base);
+        let capacity = (room / 4) as usize;
+        if self.next_cell + cells > capacity {
+            return None;
+        }
+        let at = self.layout.cell_base + 4 * self.next_cell as u64;
+        self.next_cell += cells;
+        Some(at)
+    }
+
+    /// A call through a register whose last target is remembered where the call site can read it:
+    /// a function pointer usually names one function for the whole run, and the hash probe that
+    /// finds it costs ten times what comparing against the last answer does. The cell is a cache
+    /// and nothing else, so a miss costs one compare and falls into the probe, which fills it.
+    fn emit_indirect_cache(&mut self, r: u32, cell: u64) {
+        self.f.lg(r);
+        self.f.i32c(cell as i32);
+        self.f.mem(I64_LOAD, 3, 0);
+        self.f.op(I64_EQ);
+        self.open_if();
+        self.f.i32c(cell as i32 + 8);
+        self.f.mem(I32_LOAD, 2, 0);
+        self.f.ls(L_TB);
+        self.f.lg(L_TB);
+        self.f.i32c(BLOCK_MASK as i32);
+        self.f.op(I32_AND);
+        self.f.lg(L_TB);
+        self.f.i32c(BLOCK_BITS as i32);
+        self.f.op(I32_SHR_U);
+        self.f.i32c(1);
+        self.f.op(I32_SUB);
+        self.sync_out();
+        self.f.mark();
+        self.keep_budget();
+        self.f.return_call_indirect(self.ids.ty_region, 0);
+        self.close_if();
+    }
+
+    fn emit_indirect_target(&mut self, r: u32, cell: Option<u64>) {
         let at = self.f.body.len();
         // The tag is the key of the pc plus one, which is never zero, so an empty slot reads zero.
         self.f.lg(r);
@@ -4340,6 +4382,17 @@ impl<'a> RegionEmitter<'a> {
         self.f.lg(L_TI);
         self.f.mem(I32_LOAD, 2, 0);
         self.f.ls(L_TB);
+        if let Some(cell) = cell {
+            // What the probe just found, kept where the next call through this register reads it.
+            // The host zeroes the arena when it invalidates a translation, and a slot it reuses
+            // for another region is a payload this cell no longer matches.
+            self.f.i32c(cell as i32);
+            self.f.lg(r);
+            self.f.mem(I64_STORE, 3, 0);
+            self.f.i32c(cell as i32 + 8);
+            self.f.lg(L_TB);
+            self.f.mem(I32_STORE, 2, 0);
+        }
         self.f.lg(L_TB);
         self.f.i32c(BLOCK_MASK as i32);
         self.f.op(I32_AND);
@@ -4609,7 +4662,13 @@ impl<'a> RegionEmitter<'a> {
                 self.handed.insert(addr + 4);
                 self.f.i64c((addr + 4) as i64);
                 self.f.ls(30);
-                self.emit_indirect_target(rn);
+                match self.alloc_cells(4) {
+                    Some(cell) => {
+                        self.emit_indirect_cache(rn, cell);
+                        self.emit_indirect_target(rn, Some(cell));
+                    }
+                    None => self.emit_indirect_target(rn, None),
+                }
                 self.emit_return_reg(rn);
             }
             Insn::Svc => {
