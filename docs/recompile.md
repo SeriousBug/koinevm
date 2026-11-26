@@ -149,6 +149,18 @@ the wall clock, so the emitter is still the first target; but a program that rea
 own code pays a fifth of its wall clock for code that did not exist when it started, and a native
 run never pays that at all.
 
+## The address space is the biggest single cost left
+
+One wasm memory of 4 GiB keeps every address in one place and every access free of the chunk test;
+32 of them cost a quarter of the run. `memory64` is a single memory of any size, and it also deletes
+the 32-bit wrap on every access and the per-chunk helper functions: the guest's 64-bit address is
+simply the linear-memory offset, which is what `docs/prior-art.md` calls gex's best decision.
+
+This Node answers `new WebAssembly.Memory({ initial: 1, index: "i64" })` with a 64 GiB buffer, so
+the engine to develop against has it. What it costs is that every access, every helper and every
+page module changes its address type, and Safari still does not ship it, so it belongs behind the
+one switch `docs/prior-art.md` already asks for.
+
 ## What is next, in the order the numbers put it
 
 1. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
