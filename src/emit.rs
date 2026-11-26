@@ -4250,6 +4250,39 @@ impl<'a> RegionEmitter<'a> {
         n
     }
 
+    /// Whether the register an access takes its address from is known to hold an address in the
+    /// first memory: the stack pointer, a frame address built from it, or a page the image's own
+    /// `adrp` names. The last instruction of the block that writes the register is what decides,
+    /// and a chain of two is followed because `adrp` then `add` is how a global is named.
+    fn near_base(&self, rn: u32, depth: u32) -> bool {
+        if rn == 31 {
+            return self.stack_in_first_memory;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let insns = &self.region.blocks[self.block].insns;
+        let mut last: Option<&Insn> = None;
+        for (pc, insn) in insns {
+            if *pc >= self.cur_pc {
+                break;
+            }
+            if writes_gpr(insn, rn) {
+                last = Some(insn);
+            }
+        }
+        match last {
+            Some(&Insn::AddSubImm { rd, sub: false, sf: true, shift: 0, rn: base, .. }) if rd == rn => {
+                self.near_base(base, depth - 1)
+            }
+            Some(&Insn::Adrp { rd, imm, .. }) if rd == rn => {
+                let at = ((self.cur_pc & !0xfff) as i64).wrapping_add(imm << 12) as u64;
+                at < CHUNK_BYTES
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the frame proof covers one access `[base_off, base_off + width)`.
     fn frame_covers(&self, off: i64, width: u64, rn: u32, mode: LsMode) -> bool {
         if rn != 31 || !self.frame.sealed {
@@ -7854,7 +7887,7 @@ impl<'a> RegionEmitter<'a> {
                     && rn == 31
                     && self.frame.deltas[self.block]
                         .is_some_and(|d| covered(d, base_off, 2 * (width as u64 / 8)));
-                self.near = rn == 31 && self.stack_in_first_memory;
+                self.near = self.near_base(rn, 2);
                 self.addr_base_off(rn, base_off);
                 let elem = (width / 8) as i64;
                 self.emit_load_or_store_pair(is_load, width, signed_word, L_T1, rt);

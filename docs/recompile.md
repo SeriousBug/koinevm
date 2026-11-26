@@ -106,6 +106,30 @@ dispatcher. `python3 -c pass` runs a second of guest code to print nothing, at a
 instruction where a tight loop here is 0.27 ns one. A CPython bytecode crosses the dispatcher
 several times, and every crossing is a hash probe.
 
+## What an access costs
+
+Ablation, not guesswork: with the page-table check and the chunk test each removed, on the same
+workload.
+
+| `/tmp/work.py`, guest time | |
+|---|---:|
+| as it stands | 2485 ms |
+| with every address check gone (unsound, measured only) | 1833 ms, so 26% |
+| with one wasm memory instead of 32 | 1812 ms, so 27% |
+
+So the two things an access does before it loads a byte cost about half of everything. Two of them
+are now gone or cheap:
+
+* **The chunk test.** Every access asked which of the address space's 4 GiB memories it was in.
+  The stack the plan gives a process is in the first memory by construction, so a region's entry
+  proves it once and every access through `sp` skips the test. The rest of an access's base
+  registers come from pointers loaded from memory, which nothing static resolves, so they still
+  ask. One memory instead of 32 shows what is left: 1812 ms.
+* **The frame proof** in `src/ir.rs` measured nothing. A region earns it only when no call, syscall
+  or computed jump leaves it, because the dispatcher can re-enter any region at a block in the
+  middle without the entry having run, and the regions a real program spends its time in are not
+  sealed. It is in the tree because it is sound and costs a region nothing that does not qualify.
+
 ## Where a real program's time goes
 
 `KOINEVM_USAGE=1` splits the session into the guest's own translated code, this kernel's work inside
