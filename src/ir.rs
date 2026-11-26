@@ -14,7 +14,7 @@
 //! * what an access knows about its own page: whether the address is a stack slot inside a frame
 //!   the region's own entry guard already proved, which is a check the access does not repeat.
 
-use crate::decode::Insn;
+use crate::decode::{Insn, LsMode, PairMode};
 use crate::emit::Region;
 use std::collections::BTreeSet;
 
@@ -215,4 +215,151 @@ impl StackProof {
 /// The addresses a region's blocks start at, which is what a dispatch slip names.
 pub fn block_starts(region: &Region) -> BTreeSet<u64> {
     region.blocks.iter().map(|b| b.addr).collect()
+}
+
+/// A region's stack frame, as far as a page-table check is concerned.
+///
+/// The region's entry already proves the page holding the stack pointer is mapped and writable.
+/// Everything the body then does through `sp` is inside a frame the entry allocated, so the check
+/// it repeats per access is asking a question the entry already answered. What makes that sound is
+/// that nothing between the entry and the access can change the answer: only a syscall or a call
+/// into more guest code can `mprotect` or `munmap` the frame, and a branch that leaves the region
+/// lets the dispatcher re-enter it at a block in the middle, where no guard ran.
+///
+/// So a region earns the proof only when it is sealed: no syscall, no call, no return, no computed
+/// jump, nothing that hands control anywhere but its own blocks. A back edge is fine, because the
+/// guard ran before it. `deltas[i]` is then `sp` at the end of block `i` relative to the entry, and
+/// `None` where two paths into it disagree.
+pub struct Frame {
+    pub sealed: bool,
+    pub deltas: Vec<Option<i64>>,
+    /// The window around the entry stack pointer the guard has to prove, in bytes on each side.
+    pub window: i64,
+}
+
+impl Frame {
+    pub fn of(region: &Region) -> Frame {
+        let n = region.blocks.len();
+        let mut sealed = true;
+        for b in &region.blocks {
+            for (_, insn) in &b.insns {
+                // A `ret` ends the region for its caller, which is not an entry into the middle of
+                // it: the caller's continuation lives in another region. A call, a syscall and a
+                // computed jump all hand over a pc *inside* this region, and the dispatcher may
+                // come back to one of those without the entry having run.
+                sealed &= !matches!(
+                    insn,
+                    Insn::Svc | Insn::Bl { .. } | Insn::Blr { .. } | Insn::Br { .. }
+                );
+                sealed &= !matches!(sp_step(insn), Some(None));
+            }
+        }
+        // `sp` on the way into each block, relative to the entry, where every path in agrees. A
+        // block two paths reach with different frames is unknown, and its accesses keep their
+        // check; `touched` says whether any path has arrived yet, which is what makes an unknown
+        // different from a conflict.
+        let mut enter: Vec<Option<i64>> = vec![None; n];
+        let mut exit: Vec<Option<i64>> = vec![None; n];
+        let mut touched = vec![false; n];
+        if n > 0 {
+            enter[0] = Some(0);
+            touched[0] = true;
+        }
+        let mut moved = true;
+        let mut rounds = 0;
+        while moved && rounds < 2 * n + 2 {
+            moved = false;
+            rounds += 1;
+            for i in 0..n {
+                let Some(at) = enter[i] else { continue };
+                let mut d = at;
+                for (_, ins) in &region.blocks[i].insns {
+                    if let Some(Some(step)) = sp_step(ins) {
+                        d = d.saturating_add(step);
+                    }
+                }
+                if exit[i] != Some(d) {
+                    exit[i] = Some(d);
+                    moved = true;
+                }
+                for j in targets(region, i) {
+                    if !touched[j] {
+                        enter[j] = Some(d);
+                        touched[j] = true;
+                        moved = true;
+                    } else if enter[j] != Some(d) && enter[j].is_some() {
+                        enter[j] = None;
+                        moved = true;
+                    }
+                }
+            }
+        }
+        // A block nothing reached is not code this region runs, and an unknown delta there costs
+        // nothing: `None` keeps its accesses checked either way.
+        for i in 0..n {
+            if !touched[i] {
+                enter[i] = None;
+            }
+        }
+        Frame { sealed, deltas: enter, window: 0 }
+    }
+}
+
+/// How much an instruction moves `sp`, when it moves it by a constant: `None` is an instruction
+/// that does not name it, and `Some(None)` one that does and leaves a value this cannot follow.
+fn sp_step(i: &Insn) -> Option<Option<i64>> {
+    match *i {
+        Insn::AddSubImm { rd: 31, sf: true, sub, imm, .. } => {
+            Some(Some(if sub { -(imm as i64) } else { imm as i64 }))
+        }
+        // An addressing writeback is the prologue's own frame allocation.
+        Insn::LoadStorePair { rn: 31, mode, offset, .. } => match mode {
+            PairMode::Offset => None,
+            _ => Some(Some(offset)),
+        },
+        Insn::LoadStore { rn: 31, mode, offset, .. } => match mode {
+            LsMode::Unsigned | LsMode::Unscaled | LsMode::Register => None,
+            _ => Some(Some(offset)),
+        },
+        // Anything else that names sp as a destination leaves a value the proof cannot follow.
+        Insn::LogicalImm { rd: 31, .. }
+        | Insn::LogicalReg { rd: 31, .. }
+        | Insn::Bitfield { rd: 31, .. }
+        | Insn::MoveWide { rd: 31, .. }
+        | Insn::AddSubReg { rd: 31, .. }
+        | Insn::AddSubExt { rd: 31, .. }
+        | Insn::AddSubCarry { rd: 31, .. }
+        | Insn::CondSelect { rd: 31, .. }
+        | Insn::MaddMsub { rd: 31, .. }
+        | Insn::Extract { rd: 31, .. }
+        | Insn::OneSource { rd: 31, .. }
+        | Insn::Div { rd: 31, .. }
+        | Insn::MulHigh { rd: 31, .. }
+        | Insn::MulLong { rd: 31, .. }
+        | Insn::ShiftReg { rd: 31, .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// The blocks inside the region that a block's terminator can reach.
+fn targets(region: &Region, i: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(&(pc, ref insn)) = region.blocks[i].insns.last() else { return out };
+    let mut add = |t: u64| {
+        if let Some(&j) = region.index_of.get(&t) {
+            if j != i {
+                out.push(j);
+            }
+        }
+    };
+    match *insn {
+        Insn::B { offset } => add((pc as i64 + offset) as u64),
+        Insn::BCond { offset, .. } | Insn::Cbz { offset, .. } | Insn::Tbz { offset, .. } => {
+            add((pc as i64 + offset) as u64);
+            add(pc + 4);
+        }
+        Insn::Svc => add(pc + 4),
+        _ => add(pc + 4),
+    }
+    out
 }

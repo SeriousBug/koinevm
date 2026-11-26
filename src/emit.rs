@@ -1985,6 +1985,35 @@ impl Access {
 /// left waiting on a guest that is busy.
 const POLL_QUANTUM: i32 = 1 << 16;
 
+/// How many accesses a region needs before proving its frame pays: the entry pays one more page
+/// table load and one more compare, and the region's own code is what it saves.
+const FRAME_PROOF_ACCESSES: usize = 3;
+
+/// The offset and width of an access whose address is the stack pointer plus a constant, which is
+/// the shape a frame has.
+fn frame_access(i: &Insn) -> Option<(i64, u64)> {
+    match *i {
+        Insn::LoadStore { mode, offset, rn: 31, size, .. } => match mode {
+            LsMode::Unsigned | LsMode::Unscaled | LsMode::PreIndex => Some((offset, 1u64 << size)),
+            LsMode::PostIndex => Some((0, 1u64 << size)),
+            LsMode::Register => None,
+        },
+        Insn::LoadStorePair { mode, offset, rn: 31, width, .. } => match mode {
+            PairMode::Offset | PairMode::PreIndex => Some((offset, 2 * (width as u64 / 8))),
+            PairMode::PostIndex => Some((0, 2 * (width as u64 / 8))),
+        },
+        _ => None,
+    }
+}
+
+/// Whether the frame covers `[off, off + width)`: an access the entry guard's two pages hold is one
+/// inside the stack pointer's own page or the one below it, so it cannot be above the entry `sp`.
+fn covered(delta: i64, off: i64, width: u64) -> bool {
+    let lo = delta + off;
+    let hi = lo + width as i64;
+    lo >= -4096 && hi <= 1
+}
+
 /// How many guest blocks one emitted function may hold. The body of a region nests one wasm block
 /// per guest block for its jump table, and the engine's bookkeeping for a function grows with the
 /// square of that: `cc1` has a region of 48 thousand blocks whose wasm function V8 refuses to
@@ -3676,6 +3705,17 @@ struct RegionEmitter<'a> {
     /// Set while emitting a flag-setting instruction that the branch after it consumes directly:
     /// the flags are not written to the register file, the condition is answered here instead.
     fuse: Option<u32>,
+    /// The stack frames this region proved at entry, and which block is being emitted.
+    frame: crate::ir::Frame,
+    block: usize,
+    /// Whether the region's entry proved the stack sits in the first memory, so every access
+    /// through `sp` can skip the chunk test.
+    stack_in_first_memory: bool,
+    /// Set while emitting an access the frame proof covers, whose page check is then not needed.
+    proved: bool,
+    /// Set while emitting an access whose address the region's entry proved sits in the first
+    /// memory, which is what lets it skip the chunk test every access otherwise pays.
+    near: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3710,6 +3750,7 @@ impl<'a> RegionEmitter<'a> {
         }
         f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY, inline });
         let facts = crate::ir::Flags::of(region);
+        let frame = crate::ir::Frame::of(region);
         RegionEmitter {
             f,
             region,
@@ -3731,6 +3772,11 @@ impl<'a> RegionEmitter<'a> {
             facts,
             flags_dead: false,
             fuse: None,
+            frame,
+            block: 0,
+            proved: false,
+            near: false,
+            stack_in_first_memory: false,
         }
     }
 
@@ -3745,6 +3791,29 @@ impl<'a> RegionEmitter<'a> {
         let entry_at = self.f.body.len();
         let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
+        // Every access through the stack pointer pays the chunk test, and the stack the plan gives
+        // a process is in the first memory by construction. Proving it here, once, is what lets
+        // those accesses skip the test - and a stack that a guest put past the first memory stops
+        // the run at its entry instead of reading the wrong one.
+        let stack_uses = self.region.blocks.iter().any(|b| {
+            b.insns
+                .iter()
+                .any(|(_, i)| matches!(i, Insn::LoadStore { rn: 31, .. } | Insn::LoadStorePair { rn: 31, .. }))
+        });
+        self.stack_in_first_memory = stack_uses && self.layout.chunks > 1;
+        if self.stack_in_first_memory {
+            self.f.lg(31);
+            self.f.i64c(CHUNK_BYTES as i64 - 1);
+            self.f.op(I64_GT_U);
+            self.f.op(IF);
+            self.f.body.push(0x40);
+            self.f.i32c(trap::STACK);
+            self.f.lg(31);
+            self.f.i32c(self.region.blocks[0].addr as i32);
+            self.f.call(self.ids.trap);
+            self.f.op(UNREACHABLE);
+            self.f.end();
+        }
         self.f.lg(P_ENTRY);
         self.f.ls(L_PC);
         // The budget a loop draws on, which the region before this one left in the global.
@@ -3754,17 +3823,40 @@ impl<'a> RegionEmitter<'a> {
         // guard page answers and what holds for a thread's own stack as much as for the process's.
         // A stack that ran off the end of its mapping traps here, at region entry, which every
         // guest call and return passes.
+        // A sealed region whose body uses the frame also proves the page below the stack pointer,
+        // because a frame grows down: every slot the body can name is either in the stack
+        // pointer's page or in the one under it, and then no access in the body has to ask again.
         self.f.i32c(self.layout.pte_base as i32);
         self.f.lg(31);
         self.f.i64c(12);
         self.f.op(I64_SHR_U);
         self.f.wrap_i64();
         self.f.op(I32_ADD);
-        self.f.mem(I32_LOAD8_U, 0, 0);
-        self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-        self.f.op(I32_AND);
-        self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-        self.f.op(I32_NE);
+        if self.frame_proof() {
+            self.f.lt(L_TI);
+            self.f.mem(I32_LOAD8_U, 0, 0);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_AND);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_NE);
+            self.f.lg(L_TI);
+            self.f.i32c(1);
+            self.f.op(I32_SUB);
+            self.f.i32c(self.layout.pte_base as i32);
+            self.f.op(I32_ADD);
+            self.f.mem(I32_LOAD8_U, 0, 0);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_AND);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_NE);
+            self.f.op(I32_AND);
+        } else {
+            self.f.mem(I32_LOAD8_U, 0, 0);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_AND);
+            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.op(I32_NE);
+        }
         self.f.op(IF);
         self.f.body.push(0x40);
         self.f.i32c(trap::STACK);
@@ -3857,6 +3949,7 @@ impl<'a> RegionEmitter<'a> {
         let span_at = self.f.trail.len();
         let insns = self.region.blocks[i].insns.clone();
         self.ret_pc = self.region.blocks[i].ret;
+        self.block = i;
         let mut next = self.region.blocks[i].addr;
         let n = insns.len();
         let mut k = 0;
@@ -4135,6 +4228,41 @@ impl<'a> RegionEmitter<'a> {
     /// otherwise forget what it spent: a thread that crosses regions often enough - a compiler
     /// walking a graph, a loop with a call in it - would never reach a poll at all, and would hold
     /// the host for as long as it kept working.
+    /// Whether this region can prove its own frame: sealed, and with at least one access that the
+    /// two pages the entry guard then proves actually cover.
+    fn frame_proof(&self) -> bool {
+        self.frame.sealed && self.frame_provable() >= FRAME_PROOF_ACCESSES
+    }
+
+    /// How many accesses of the body the frame proof would cover.
+    fn frame_provable(&self) -> usize {
+        let mut n = 0;
+        for (i, b) in self.region.blocks.iter().enumerate() {
+            let Some(d) = self.frame.deltas[i] else { continue };
+            for (_, insn) in &b.insns {
+                if let Some((off, width)) = frame_access(insn) {
+                    if covered(d, off, width) {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// Whether the frame proof covers one access `[base_off, base_off + width)`.
+    fn frame_covers(&self, off: i64, width: u64, rn: u32, mode: LsMode) -> bool {
+        if rn != 31 || !self.frame.sealed {
+            return false;
+        }
+        let at = match mode {
+            LsMode::Unsigned | LsMode::Unscaled | LsMode::PreIndex => off,
+            LsMode::PostIndex => 0,
+            LsMode::Register => return false,
+        };
+        self.frame.deltas[self.block].is_some_and(|d| covered(d, at, width))
+    }
+
     fn keep_budget(&mut self) {
         self.f.lg(L_POLL);
         self.f.gs(self.ids.poll_counter);
@@ -5242,6 +5370,11 @@ impl<'a> RegionEmitter<'a> {
     /// by definition, so the comparison can never be true. Below the first chunk it is the only
     /// thing that catches a 64-bit address wrapping through the 32-bit offset it becomes.
     fn check_access(&mut self, addr: u32, size: u64, write: bool, range: bool) {
+        // The frame proof: the region's entry checked the pages this access is in, and nothing
+        // since then can have changed them.
+        if self.proved {
+            return;
+        }
         if range {
             self.check_byte(addr, size);
         }
@@ -6857,11 +6990,11 @@ impl<'a> RegionEmitter<'a> {
     /// wasm names the memory in the instruction, so an access past the first 4 GiB is a call, and a
     /// run with one chunk emits none of this.
     fn chunked_if(&mut self, addr: u32, result: Option<u8>) {
+        // One compare against the top of the first chunk, rather than a shift and a wrap: the
+        // answer is the same and this is the sequence every access pays.
         self.f.lg(addr);
-        self.f.i64c(32);
-        self.f.op(I64_SHR_U);
-        self.f.wrap_i64();
-        self.f.op(I32_EQZ);
+        self.f.i64c(CHUNK_BYTES as i64 - 1);
+        self.f.op(I64_LE_U);
         self.f.op(IF);
         self.f.body.push(result.unwrap_or(0x40));
         self.open += 1;
@@ -6924,6 +7057,13 @@ impl<'a> RegionEmitter<'a> {
             self.inline_mem(0, acc);
             return;
         }
+        if self.near {
+            self.check_access(addr, shape.width, false, false);
+            self.f.lg(addr);
+            self.f.wrap_i64();
+            self.inline_mem(0, acc);
+            return;
+        }
         self.chunked_if(addr, Some(shape.value));
         self.check_access(addr, shape.width, false, false);
         self.f.lg(addr);
@@ -6950,6 +7090,14 @@ impl<'a> RegionEmitter<'a> {
         }
         if self.layout.chunks == 1 {
             self.check_access(addr, shape.width, true, true);
+            self.f.lg(addr);
+            self.f.wrap_i64();
+            self.push_value(value);
+            self.inline_mem(0, acc);
+            return;
+        }
+        if self.near {
+            self.check_access(addr, shape.width, true, false);
             self.f.lg(addr);
             self.f.wrap_i64();
             self.push_value(value);
@@ -7060,6 +7208,8 @@ impl<'a> RegionEmitter<'a> {
     fn emit_insn(&mut self, addr: u64, insn: Insn) -> Result<(), String> {
         self.cur_pc = addr;
         self.narrow = narrows_to_low_half(&insn);
+        self.proved = false;
+        self.near = false;
         if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
@@ -7700,6 +7850,11 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::LoadStorePair { is_load, mode, offset, rn, rt, rt2, width, signed_word } => {
                 let base_off = if mode == PairMode::PostIndex { 0 } else { offset };
+                self.proved = self.frame.sealed
+                    && rn == 31
+                    && self.frame.deltas[self.block]
+                        .is_some_and(|d| covered(d, base_off, 2 * (width as u64 / 8)));
+                self.near = rn == 31 && self.stack_in_first_memory;
                 self.addr_base_off(rn, base_off);
                 let elem = (width / 8) as i64;
                 self.emit_load_or_store_pair(is_load, width, signed_word, L_T1, rt);
