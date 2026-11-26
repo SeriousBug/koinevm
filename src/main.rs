@@ -498,6 +498,16 @@ fn run(args: &[String]) -> Result<(), String> {
                     Some("page") => {
                         let parsed = (|| -> Result<(String, Vec<u8>), String> {
                             let path = req.get(1).ok_or("page needs an image")?.to_string();
+                            // The pcs this page has already been translated for: a region already
+                            // starts at each one, in a module the host installed, so a translation
+                            // stops there instead of emitting a second copy.
+                            let done: Vec<u64> = req
+                                .iter()
+                                .filter_map(|a| a.strip_prefix("done="))
+                                .flat_map(|list| list.split(','))
+                                .filter(|a| !a.is_empty())
+                                .filter_map(|a| u64::from_str_radix(a, 16).ok())
+                                .collect();
                             let base = u64::from_str_radix(req.get(2).ok_or("page needs a base")?, 16)
                                 .map_err(|_| "bad base")?;
                             let at = u64::from_str_radix(req.get(3).ok_or("page needs an address")?, 16)
@@ -521,7 +531,7 @@ fn run(args: &[String]) -> Result<(), String> {
                                 let bytes =
                                     unhex(req.get(6).ok_or("a page with no image needs bytes")?)?;
                                 let site = emit::sites_of_code(at, &bytes);
-                                let res = emit::translate_page(&site, at, &cfg, cell_base, map_top)?;
+                                let res = emit::translate_page(&site, at, &cfg, cell_base, map_top, &done)?;
                                 let regions: Vec<String> = res
                                     .regions
                                     .iter()
@@ -567,7 +577,9 @@ fn run(args: &[String]) -> Result<(), String> {
                                 return Ok((head, res.wasm));
                             }
                             let mut fresh: Option<elf::Elf> = None;
-                            if let Some(hex) = req.get(6) {
+                            // A `-` says the page is the image's own bytes, which is what a request
+                            // that names no page bytes at all says as well.
+                            if let Some(hex) = req.get(6).filter(|a| **a != "-") {
                                 let mut image = load_image(&path, Some(base))?;
                                 patch_page(&mut image, at, hex)?;
                                 fresh = Some(image);
@@ -575,7 +587,7 @@ fn run(args: &[String]) -> Result<(), String> {
                             let (res, image) = match &fresh {
                                 Some(image) => {
                                     let site = emit::sites(&[image]);
-                                    (emit::translate_page(&site, at, &cfg, cell_base, map_top)?, image)
+                                    (emit::translate_page(&site, at, &cfg, cell_base, map_top, &done)?, image)
                                 }
                                 None => {
                                     if !cache.contains_key(&(path.clone(), base)) {
@@ -584,7 +596,7 @@ fn run(args: &[String]) -> Result<(), String> {
                                         cache.insert((path.clone(), base), (image, site));
                                     }
                                     let (image, site) = &cache[&(path.clone(), base)];
-                                    (emit::translate_page(site, at, &cfg, cell_base, map_top)?, image)
+                                    (emit::translate_page(site, at, &cfg, cell_base, map_top, &done)?, image)
                                 }
                             };
                             let regions: Vec<String> = res

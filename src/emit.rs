@@ -9990,6 +9990,7 @@ pub fn translate_page(
     cfg: &Config,
     cell_base: u64,
     map_top: u64,
+    done: &[u64],
 ) -> Result<PageOutput, String> {
     check_arena(cell_base, map_top)?;
     let page = at & !0xfff;
@@ -10003,12 +10004,17 @@ pub fn translate_page(
     // to branch to it for it to be executed. It is asked about here rather than written into the
     // site, because the entry set of a program the size of a browser is a hundred thousand
     // addresses and copying it costs more than translating the page does.
-    let is_stop = |pc: u64| pc == at || entries.contains(&pc) || pointer_entries.contains(&pc);
+    // A pc this page has already been translated for is a place a region already starts, in a
+    // module the host has installed: emitting it again would be a second copy of code that is
+    // already running, and the host pays for the pages it already has. `done` names those, so a
+    // second entry into a page emits what only this entry reaches.
+    let is_stop =
+        |pc: u64| pc == at || done.contains(&pc) || entries.contains(&pc) || pointer_entries.contains(&pc);
 
     let mut starts: Vec<u64> = Vec::new();
     starts.push(at);
     for &e in entries.range(page..page + 0x1000).chain(pointer_entries.range(page..page + 0x1000)) {
-        if e != at {
+        if e != at && !done.contains(&e) {
             starts.push(e);
         }
     }

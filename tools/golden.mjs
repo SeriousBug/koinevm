@@ -114,7 +114,7 @@ for (const path of fixtures()) {
     h.update(readFileSync(tmp));
     h.update("page");
     for (const link of addresses(path)) {
-      const at = moved ? base + link : link;
+      const at = moved ? BigInt(base) + link : link;
       const { module, head } = await ask(
         `page ${path} ${base.toString(16)} ${at.toString(16)} ${CELL_BASE.toString(16)} ${MAP_TOP.toString(16)}`,
       );
@@ -140,7 +140,7 @@ for (const path of fixtures()) {
   } catch (e) {
     // A fixture that will not translate at all (an interpreter the tree does not carry) says
     // nothing about the emitter.
-    console.error(`skip    ${path}`);
+    console.error(`skip    ${path}: ${String(e).split("\n")[0]}`);
   }
 }
 child.stdin.end();

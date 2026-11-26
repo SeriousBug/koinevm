@@ -82,6 +82,9 @@ export class Translator {
     this.dead = null;
     this.cellTail = LINK_BASE;
     this.mapTail = LINK_END;
+    /// Which pcs each page has been translated for, by image: a page entered a second time emits
+    /// only the region that entry reaches, because every earlier one already runs.
+    this.served = new Map();
     this.pageQueue = Promise.resolve();
     this.child.stdout.on("data", (chunk) => {
       this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
@@ -146,7 +149,9 @@ export class Translator {
   }
 
   page(image, base, at, bytes = null) {
-    const tail = bytes ? ` ${bytes}` : "";
+    // The page bytes take a field of their own, `-` when the file is what the page holds, because
+    // what follows them is the list of entries this page was already translated for.
+    let tail = bytes ? ` ${bytes}` : "";
     // No image is a page the guest generated: the bytes it holds are the whole of what there is.
     const from = image || "-";
     const where = image ? base.toString(16) : "0";
@@ -155,9 +160,15 @@ export class Translator {
     const run = async () => {
       const cellBase = this.cellTail;
       const mapTop = this.mapTail;
+      // Every pc this page was translated for before: a region already starts at each one in a
+      // module the host installed, and emitting them again is what makes a page that is entered
+      // twice cost twice.
+      const served = this.served.get(image || "")?.get(at & ~0xfff);
+      const done = served && served.size ? ` done=${[...served].map((pc) => pc.toString(16)).join(",")}` : "";
+      if (done && !tail) tail = " -";
       const answer = await this.ask(
         `page ${from} ${where} ${at.toString(16)} ` +
-          `${cellBase.toString(16)} ${mapTop.toString(16)}${tail}`,
+          `${cellBase.toString(16)} ${mapTop.toString(16)}${tail}${done}`,
       );
       if (answer.ok) {
         const cells = answer.cells ?? 0;
@@ -177,6 +188,12 @@ export class Translator {
         }
         this.cellTail = cellBase + cells;
         this.mapTail = mapTop - maps;
+        let byPage = this.served.get(image || "");
+        if (!byPage) this.served.set(image || "", (byPage = new Map()));
+        const page = at & ~0xfff;
+        let pcs = byPage.get(page);
+        if (!pcs) byPage.set(page, (pcs = new Set()));
+        pcs.add(at);
       }
       return answer;
     };
