@@ -1701,8 +1701,8 @@ pub fn translate(
     }
     let mut instructions = 0usize;
     let mut unsupported: Vec<(u64, String)> = Vec::new();
-    let (bodies, failed, handed, links) = if cfg.lazy {
-        (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new())
+    let (bodies, failed, handed, links, cells_used) = if cfg.lazy {
+        (Vec::new(), Vec::new(), BTreeSet::new(), Vec::new(), 0)
     } else {
         emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "module")
     };
@@ -1763,7 +1763,7 @@ pub fn translate(
     pages.dedup();
     Ok(Output {
         pages,
-        cells: links.len() as u64 * 4,
+        cells: cells_used as u64 * 4,
         links,
         entry,
         sp,
@@ -3346,13 +3346,13 @@ fn region_body(
     unsupported: &mut Vec<(u64, String)>,
     bytes: &mut Bytes,
     next_cell: usize,
-) -> Result<(Func, BTreeSet<u64>, Exits, Vec<(u64, u64)>), String> {
+) -> Result<(Func, BTreeSet<u64>, Exits, Vec<(u64, u64)>, usize), String> {
     let mut first = Vec::new();
     let mut exits = Exits::default();
     match RegionEmitter::new(region, layout, ids, &mut first, &mut exits, bytes, next_cell).emit() {
-        Ok((body, pcs, links)) => {
+        Ok((body, pcs, links, cells)) => {
             unsupported.extend(first);
-            Ok((body, pcs, exits, links))
+            Ok((body, pcs, exits, links, cells))
         }
         Err(_) if !layout.allow_undefined => {
             let lenient = Layout { allow_undefined: true, ..*layout };
@@ -3361,9 +3361,9 @@ fn region_body(
             match RegionEmitter::new(region, &lenient, ids, &mut second, &mut exits, bytes, next_cell)
                 .emit()
             {
-                Ok((body, pcs, links)) => {
+                Ok((body, pcs, links, cells)) => {
                     unsupported.extend(second);
-                    Ok((body, pcs, exits, links))
+                    Ok((body, pcs, exits, links, cells))
                 }
                 Err(e) => {
                     unsupported.extend(second);
@@ -3403,17 +3403,20 @@ fn emit_regions(
     ty_region: u32,
     unsupported: &mut Vec<(u64, String)>,
     what: &str,
-) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>, Vec<(u64, u64)>) {
+) -> (Vec<Func>, Vec<bool>, BTreeSet<u64>, Vec<(u64, u64)>, usize) {
     let mut bodies = Vec::with_capacity(regions.len());
     let mut failed = Vec::with_capacity(regions.len());
     let mut handed = BTreeSet::new();
     let mut links = Vec::new();
+    // Where the next region starts allocating in the arena: a static call site takes one cell and
+    // an indirect one four, so the cursor is what the host has to advance by, not the site count.
+    let mut cells_used = 0usize;
     let mut exits = Exits::default();
     let mut bytes = Bytes { report: std::env::var_os("KOINEVM_BYTES").is_some(), ..Bytes::default() };
     for region in regions {
         let entry = region.blocks[0].addr;
-        match region_body(region, layout, ids, unsupported, &mut bytes, links.len()) {
-            Ok((body, pcs, counted, found)) => {
+        match region_body(region, layout, ids, unsupported, &mut bytes, cells_used) {
+            Ok((body, pcs, counted, found, cells)) => {
                 bodies.push(body);
                 failed.push(false);
                 // A pc the poll hands the host can be resumed at, so every key of a map needs a
@@ -3422,6 +3425,7 @@ fn emit_regions(
                 handed.extend(pcs);
                 exits += counted;
                 links.extend(found);
+                cells_used = cells;
             }
             Err(e) => {
                 unsupported.push((entry, e));
@@ -3436,7 +3440,7 @@ fn emit_regions(
     if bytes.report {
         bytes.print(what);
     }
-    (bodies, failed, handed, links)
+    (bodies, failed, handed, links, cells_used)
 }
 
 /// The address an instruction sits at is the key its refusal is recorded under, so the message
@@ -3730,7 +3734,7 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
-    fn emit(mut self) -> Result<(Func, BTreeSet<u64>, Vec<(u64, u64)>), String> {
+    fn emit(mut self) -> Result<(Func, BTreeSet<u64>, Vec<(u64, u64)>, usize), String> {
         // A dispatch the poll stops on leaves the region at one of these blocks, and only a slot of
         // the dispatcher names a block that is not a region's first: which one it is is the runtime
         // value, so every block gets the slot.
@@ -3846,7 +3850,7 @@ impl<'a> RegionEmitter<'a> {
         for (i, n) in self.f.local_bytes.iter().enumerate() {
             self.bytes.by_local[i] += n;
         }
-        Ok((self.f, self.handed, self.links))
+        Ok((self.f, self.handed, self.links, self.next_cell))
     }
 
     fn emit_block(&mut self, i: usize) -> Result<(), String> {
@@ -10054,7 +10058,7 @@ pub fn translate_page(
             }
         }
     }
-    let (bodies, failed, handed, links) =
+    let (bodies, failed, handed, links, cells_used) =
         emit_regions(&regions, &layout, &ids, ty_region, &mut unsupported, "page");
     let mut out_regions = Vec::new();
     for (i, (region, body)) in regions.iter().zip(bodies).enumerate() {
@@ -10082,7 +10086,7 @@ pub fn translate_page(
     Ok(PageOutput {
         wasm: m.encode(),
         regions: out_regions,
-        cells: links.len() as u64 * 4,
+        cells: cells_used as u64 * 4,
         links,
         maps: map_bytes.len() as u64,
         unsupported,

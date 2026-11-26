@@ -552,7 +552,7 @@ export class Mach {
     // zeroed falls back to the probe, which is correct whatever the slot means now.
     const cellTop = this.translator.cellTail;
     if (cellTop > LINK_BASE) {
-      this.view.set(new Uint8Array(this.memory.buffer, LINK_BASE, cellTop - LINK_BASE), 0);
+      new Uint8Array(this.memory.buffer, LINK_BASE, cellTop - LINK_BASE).fill(0);
     }
     const space = this.kernel.space;
     for (let p = Math.floor(lo / 0x1000); p < Math.ceil(hi / 0x1000); p++) {
