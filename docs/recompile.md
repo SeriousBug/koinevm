@@ -92,13 +92,13 @@ from the commit before this work in a worktree, so both are measured by the same
 | `dsp2` two computed gotos per step | 210.2 | 138.7 ms | -34% |
 
 Real programs, `tools/run-rootfs.sh`, with the translation cache dropped on both sides so the
-translator is measured too:
+translator is measured too. The column is the whole session, which is what a program's wall clock
+pays:
 
 | | before | after |
 |---|---:|---:|
-| `python3 -c pass`, guest time | 1105 ms | 1007 ms |
-| `python3 -c pass`, wall time | 1.33 s | 1.18 s |
-| `git --version`, guest time | 246 ms | 240 ms |
+| `python3 -c pass`, session | 1.33 s | 1.18 s |
+| `git --version`, session | 246 ms | 240 ms |
 
 The shape of it: the kernels a pass can see through moved 20% to 40%, and a CPython startup moved
 9%. CPython is still 40x native, and that is neither the flags nor the memory: it is the
@@ -106,22 +106,55 @@ dispatcher. `python3 -c pass` runs a second of guest code to print nothing, at a
 instruction where a tight loop here is 0.27 ns one. A CPython bytecode crosses the dispatcher
 several times, and every crossing is a hash probe.
 
+## Where a real program's time goes
+
+`KOINEVM_USAGE=1` splits the session into the guest's own translated code, this kernel's work inside
+a syscall, and everything else, which is a page being translated and a module compiled. The
+workload is `tests`-shaped rather than a numeric loop: it counts words in 60k generated words
+through a class with methods, throws and catches, sorts, formats, serialises with `json`, runs a
+300k-iteration generator expression and 17k calls of a recursive `fib`.
+
+| `/tmp/work.py` | native | guest |
+|---|---:|---:|
+| CPU in the program | 102 ms | 2500 ms, 24x |
+| session wall clock | 119 ms | 3224 ms |
+| of which translating 630 pages | - | 724 ms, 22% |
+
+That is the shape of what is left: the guest's own code is 24x native and it is three quarters of
+the wall clock, so the emitter is still the first target; but a program that reaches much of its
+own code pays a fifth of its wall clock for code that did not exist when it started, and a native
+run never pays that at all.
+
 ## What is next, in the order the numbers put it
 
-1. **A call and a return without the dispatcher.** A guest `bl` to a known target is a direct wasm
-   `call`, and the callee's `ret` is the wasm `return` that follows it: the caller then compares the
-   pc it got back against its own return address and continues inline when it matches. That is what
-   makes CPython and node fast, and it is the one item on this list that needs a depth guard for
-   guest recursion that would otherwise run out of wasm stack.
-2. **A stack slot the entry guard already proved.** The region entry checks the page holding the
+1. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
+   interpreter's bytecode dispatch compiles to, and CPython builds its target table at run time, so
+   the translator cannot read it and `emit_dispatch` has no map to consult. Every bytecode is then
+   an open-addressed probe: `dsp` costs 5.4 ns a step against 0.5 native. The map already exists as
+   a per-region structure in guest memory, and the host already knows a pc is a `br` target when it
+   is asked to translate for it: the fix is to allocate an empty map per region that has a `br` and
+   let the host fill it, so the site's existing lookup answers the second time.
+2. **A call and a return without the dispatcher.** Tried and reverted: a non-tail `call_indirect`
+   with the callee's `return` checked against the call site's own address, guarded by a depth
+   counter so guest recursion cannot outgrow the engine's stack. It cost more than it saved, because
+   the guard is a global read, an increment, a compare and a branch on both sides of the call, and a
+   tail call does not keep a frame the engine has to build. `blr` went from 252.6 to 276.8 ms. What
+   would work is the same trick without the guard: keeping the frame only for a callee whose region
+   holds no call, where the depth is one by construction.
+3. **Translation, page by page.** 630 translations for one script, 0.61 ms of translator and 0.31 ms
+   of install each, every one of them synchronous inside the session loop. Three ways in, in
+   increasing order of work: batch the misses (one pipe round trip per group of pages), move the
+   translator into the host's process so a miss is a function call, and cache translations on disk
+   so a second run of the same program translates nothing.
+4. **A stack slot the entry guard already proved.** The region entry checks the page holding the
    stack pointer. Everything a function does through `sp` inside that page is then checked again per
    access, and it is the majority of the accesses in prologue-and-locals code. `ir::StackProof` is
    the shape of the answer: prove the frame's page once at entry, and prove a paragraph of code that
    cannot unmap it.
-3. **A page-level check hoisted out of a loop.** `mem` is 8x native and every access pays the page
+5. **A page-level check hoisted out of a loop.** `mem` is 8x native and every access pays the page
    table. A loop whose base register and offsets are known to stay inside one page needs the check
    once, not per iteration, and that is a value-range question over the loop's induction variables.
-4. **Keep a value on the wasm stack instead of a local.** `and x11, x9, #3` followed by
+6. **Keep a value on the wasm stack instead of a local.** `and x11, x9, #3` followed by
    `add x8, x8, x11` moves the intermediate through a local that nothing else reads. Fusing the two
    is a peephole over consecutive instructions.
 
@@ -155,4 +188,6 @@ several times, and every crossing is a hash probe.
   validate is named with its pc.
 * `tools/kernels.sh N` rebuilds the kernel ladder from this tree and keeps the fastest of three
   runs, because this machine moves every number by 10% between runs on its own.
-* `KOINEVM_BYTES=1` still prints where a region's bytes went, `KOINEVM_EXITS=1` where its exits are.
+* `KOINEVM_BYTES=1` still prints where a region's bytes went, `KOINEVM_EXITS=1` where its exits are,
+  and `KOINEVM_USAGE=1` says how much of a run's wall clock was the guest and how much was code that
+  had to be translated before the guest could run it.
