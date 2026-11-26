@@ -2,6 +2,37 @@
 
 Working notes, newest first. Each entry says what, why, and what would show it worked.
 
+## The dispatcher is what a real program pays for
+
+**State.** The flag word, the range check a chunk test already answered, the second entry into a
+page and the indirect call site are done; `docs/recompile.md` has what each one moved. An integer
+kernel is 21% to 40% faster and a CPython startup is 9% faster and 11% shorter on the wall, which is
+the shape of the remaining problem: the kernels moved because a pass could see through them, and
+CPython did not because what it spends its second of startup on is transfers.
+
+**What.** A `bl` to a known target is a direct wasm `call`, and the callee's `ret` is the `return`
+that follows it. The caller compares the pc it got back against its own return address and continues
+inline when it matches, handing the pc to the dispatcher when it does not.
+
+**Why.** A CPython bytecode crosses the dispatcher several times, and every crossing is a hash
+probe: `python3 -c pass` runs a second of guest code to print nothing, at about 20 ns a guest
+instruction where a tight loop is 0.27 ns one. The static-call cell already made the *call* half
+cheap (8.05 ns on the 50M loop); what is left is that a return is a dispatch too.
+
+**How.** The blocker is the function id: `emit_regions` assigns one after a region's body is
+emitted, so a caller cannot name a callee it has not emitted yet. Add the functions first, pass the
+map in, and emit the bodies into them. Then at a `bl` site whose target is a region of this module:
+`call $callee(<block>)`, compare the returned pc with `addr + 4`, and return it when it is
+something else. A page module cannot name the image's regions and the image cannot name a page's, so
+a cross-module call stays on the table, but a `call_indirect` that is not a tail call plus the same
+comparison is still one probe instead of a probe in the dispatcher.
+
+**Risks.** A wasm call frame per guest call bounds guest recursion by the engine's stack, which is
+what the tail call avoided: either keep a depth counter and fall back to the dispatcher past a
+limit, or only do this for a callee whose region holds no call at all, where the depth is one.
+
+**What it should show.** `python3 -c pass`, node's own startup, and a call-heavy Python loop.
+
 ## Link static edges, and stop hashing on every transfer
 
 **State.** Landed. A static call went from 23.78 to 8.05 ns/op on the 50M-call loop; the indirect

@@ -83,27 +83,28 @@ from the commit before this work in a worktree, so both are measured by the same
 
 | kernel | before | after | |
 |---|---:|---:|---|
-| `flags` `subs`/`b.ne` | 45.0 | 25.4 ms | -44% |
-| `loop` a counted integer loop | 50.9 | 34.2 ms | -33% |
-| `mem` 4 loads + 4 stores an iteration | 236.9 | 185.6 ms | -22% |
-| `call` a direct call and its ret | 95.6 | 84.3 ms | -12% |
-| `blr` a call through a function pointer | 291.2 | 250.6 ms | -14% |
-| `dsp` a computed goto per step | 138.1 | 141.0 ms | flat |
-| `dsp2` two computed gotos per step | 199.8 | 140.7 ms | -30% |
+| `flags` `subs`/`b.ne` | 46.3 | 27.7 ms | -40% |
+| `loop` a counted integer loop | 51.1 | 40.3 ms | -21% |
+| `mem` 4 loads + 4 stores an iteration | 239.4 | 184.4 ms | -23% |
+| `call` a direct call and its ret | 95.9 | 84.4 ms | -12% |
+| `blr` a call through a function pointer | 292.3 | 252.6 ms | -14% |
+| `dsp` a computed goto per step | 147.5 | 134.6 ms | -9% |
+| `dsp2` two computed gotos per step | 210.2 | 138.7 ms | -34% |
 
-Real programs, guest time, `tools/run-rootfs.sh`:
+Real programs, `tools/run-rootfs.sh`, with the translation cache dropped on both sides so the
+translator is measured too:
 
 | | before | after |
 |---|---:|---:|
-| `python3 -c pass` | 1148 ms | 991 ms |
-| `python3 -c pass`, wall time | 1.34 s | 1.19 s |
-| `git --version` | 247 ms | 239 ms |
+| `python3 -c pass`, guest time | 1105 ms | 1007 ms |
+| `python3 -c pass`, wall time | 1.33 s | 1.18 s |
+| `git --version`, guest time | 246 ms | 240 ms |
 
-The two numbers that matter for the shape of the work: an integer kernel is now 33% faster and a
-CPython startup is 14% faster. CPython is still 40x native, and that is not the flags and not the
-memory: it is the dispatcher. `python3 -c pass` runs 1.0 s of guest code to print nothing, which is
-about 50M guest instructions at 20 ns each, and a tight loop here is 0.27 ns an instruction. A
-CPython bytecode crosses the dispatcher several times, and every crossing is a hash probe.
+The shape of it: the kernels a pass can see through moved 20% to 40%, and a CPython startup moved
+9%. CPython is still 40x native, and that is neither the flags nor the memory: it is the
+dispatcher. `python3 -c pass` runs a second of guest code to print nothing, at about 20 ns a guest
+instruction where a tight loop here is 0.27 ns one. A CPython bytecode crosses the dispatcher
+several times, and every crossing is a hash probe.
 
 ## What is next, in the order the numbers put it
 
@@ -123,6 +124,29 @@ CPython bytecode crosses the dispatcher several times, and every crossing is a h
 4. **Keep a value on the wasm stack instead of a local.** `and x11, x9, #3` followed by
    `add x8, x8, x11` moves the intermediate through a local that nothing else reads. Fusing the two
    is a peephole over consecutive instructions.
+
+### The rest of the list, and why it is not in front
+
+* **Width facts.** Every W-form instruction masks to 32 bits and widens back, which is 2.4% of a
+  module's bytes but also two operations per value named. A "known zero-extended above bit 32" fact
+  on a value removes most of it and lets W-form arithmetic stay in `i32` end to end. Worth doing
+  behind the register file rather than instead of it, because the two share the same value tracking.
+* **Structure the control flow for the whole function.** A stackifier over a real CFG turns forward
+  edges into `block`s and back edges into `loop`s, which removes the per-region `br_table` and the
+  24% of a module that is branch and call machinery today. It is a rewrite of region discovery, so
+  it wants to come after the transfer path above, which changes what a region is for.
+* **Poll less.** Every backward branch opens with a six-operation budget check. A loop that leaves
+  the region already has a safe point at the call, but the dispatcher does not check the budget, so
+  skipping the poll there would be unsound until it does.
+* **Translate in the host's process.** A page miss is a pipe round trip to a child process, 0.7 to
+  2.0 ms, and python makes 461 of them. Compiling the translator to wasm and instantiating it beside
+  the guest removes the pipe and the process; `tools/replay-page.mjs` is the measurement of it.
+* **A cache that survives a run.** Page modules are in memory only, so every launch translates
+  again.
+* **Batch the misses.** One page per round trip, synchronously inside the session loop.
+* **Tiering.** Translate plainly at first and re-translate a function that gets hot with the passes
+  on. The dispatch slots and the link cells already exist to publish a second translation, which is
+  what makes this the cheap way to pay for expensive passes without paying for them at startup.
 
 ## How to keep it honest
 
