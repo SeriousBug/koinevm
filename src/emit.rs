@@ -5236,8 +5236,15 @@ impl<'a> RegionEmitter<'a> {
     /// always emitted. A program's correctness depends on the fault rather than on its speed, and
     /// an access to the engine's own pages - the register shadow, the page table, the dispatch
     /// table - is a wild pointer that has to stop instead of landing.
-    fn check_access(&mut self, addr: u32, size: u64, write: bool) {
-        self.check_byte(addr, size);
+    /// `range` says whether the address still has to be compared against the memory's size. Past
+    /// the first chunk nothing has to: the chunk test that chose this path already proved the
+    /// address is below 4 GiB, and a machine with more than one chunk has more than 4 GiB of memory
+    /// by definition, so the comparison can never be true. Below the first chunk it is the only
+    /// thing that catches a 64-bit address wrapping through the 32-bit offset it becomes.
+    fn check_access(&mut self, addr: u32, size: u64, write: bool, range: bool) {
+        if range {
+            self.check_byte(addr, size);
+        }
         // The load of the first page and the load of the last byte are combined rather than
         // tested one after the other, so an access that stays inside a page costs one branch.
         self.pte_byte(addr, 0);
@@ -6911,14 +6918,14 @@ impl<'a> RegionEmitter<'a> {
             return;
         }
         if self.layout.chunks == 1 {
-            self.check_access(addr, shape.width, false);
+            self.check_access(addr, shape.width, false, true);
             self.f.lg(addr);
             self.f.wrap_i64();
             self.inline_mem(0, acc);
             return;
         }
         self.chunked_if(addr, Some(shape.value));
-        self.check_access(addr, shape.width, false);
+        self.check_access(addr, shape.width, false, false);
         self.f.lg(addr);
         self.f.wrap_i64();
         self.inline_mem(0, acc);
@@ -6942,7 +6949,7 @@ impl<'a> RegionEmitter<'a> {
             return;
         }
         if self.layout.chunks == 1 {
-            self.check_access(addr, shape.width, true);
+            self.check_access(addr, shape.width, true, true);
             self.f.lg(addr);
             self.f.wrap_i64();
             self.push_value(value);
@@ -6950,7 +6957,7 @@ impl<'a> RegionEmitter<'a> {
             return;
         }
         self.chunked_if(addr, None);
-        self.check_access(addr, shape.width, true);
+        self.check_access(addr, shape.width, true, false);
         self.f.lg(addr);
         self.f.wrap_i64();
         self.push_value(value);
