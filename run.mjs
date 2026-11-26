@@ -567,6 +567,19 @@ if (code === 4) {
 if (process.env.KOINEVM_TIME) {
   console.error(`guest run ${Number(elapsed - started) / 1e6} ms`);
 }
+// Where the time went: the guest's own translated code, this kernel's work inside a syscall, and
+// what neither is charged for, which is a page being translated and a module compiled. `real` is
+// the whole session, so the difference is what the wall clock paid for code that did not exist yet.
+if (process.env.KOINEVM_USAGE) {
+  const u = session.root.usage;
+  const mach = session.root.mach;
+  const ms = (ns) => (ns / 1e6).toFixed(1);
+  console.error(
+    `usage: user ${ms(u.user)} ms, sys ${ms(u.sys)} ms, ` +
+      `wall ${ms(Number(elapsed - started))} ms, translation ${ms(Number(elapsed - started) - u.user - u.sys)} ms`,
+  );
+  console.error(`  ${mach.misses} page translations`);
+}
 // Which dispatch slots the run really used, by why each one exists: a translated module carries the
 // reason in the slot's pad word, and `--track-slots` leaves a mark in the ones the dispatcher named.
 if (process.env.KOINEVM_CENSUS) census(root);

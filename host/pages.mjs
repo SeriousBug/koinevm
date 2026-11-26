@@ -276,6 +276,11 @@ export class Mach {
     /// translation each: `KOINEVM_CENSUS` prints it, and it is the price of a table that only holds
     /// the pcs its code hands over.
     this.misses = 0;
+    /// What a miss spent, in the order it spends it: the pipe to the translator and its work, the
+    /// engine's compile of the module, the install, and the run that follows it. `KOINEVM_USAGE`
+    /// prints the totals beside the guest's own time, which is the only way to see that a program
+    /// can spend more of its wall clock translating than executing.
+    this.phases = [0, 0, 0, 0, 0];
     this.links = new Map();
     /// The blocks a page named that have no slot yet, by pc: `[region slot, block]`. The dispatcher
     /// takes one when it asks for the pc, and until then the table holds no word for it. A slot
@@ -732,6 +737,7 @@ export class Mach {
     }
     const out = this.kernel.usage.run(() => this.instance.exports.run(0n, 0n, 1));
     T.push(performance.now());
+    for (let i = 1; i < T.length; i++) this.phases[i - 1] += T[i] - T[i - 1];
     if (process.env.KOINEVM_TRACE_PAGES)
       console.error(`  phases ${T.slice(1).map((t, i) => (t - T[i]).toFixed(1)).join(" ")} status ${out}`);
     return out;
