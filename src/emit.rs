@@ -333,23 +333,23 @@ pub struct Config {
     pub lazy: bool,
 }
 
-struct Block {
-    addr: u64,
-    insns: Vec<(u64, Insn)>,
+pub(crate) struct Block {
+    pub(crate) addr: u64,
+    pub(crate) insns: Vec<(u64, Insn)>,
     /// The pc this block returns to, when it is the body of a callee inlined at the one call site
     /// that reaches it. A `ret` here compares x30 against it and branches straight back, instead of
     /// handing the register file to the dispatcher and asking it for another region.
-    ret: Option<u64>,
+    pub(crate) ret: Option<u64>,
 }
 
-struct Region {
-    blocks: Vec<Block>,
-    index_of: HashMap<u64, usize>,
+pub(crate) struct Region {
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) index_of: HashMap<u64, usize>,
     /// Where a `br` finds the blocks of this region, by the pc of the `br`: one map per region,
     /// keyed on the pc of every block it holds, and every `br` here reads that one copy. A `br`
     /// whose value is a block of this region jumps there without leaving wasm. Empty when the
     /// region's map did not fit in the arena.
-    maps: HashMap<u64, (u64, u32)>,
+    pub(crate) maps: HashMap<u64, (u64, u32)>,
 }
 
 pub struct Stats {
@@ -3448,6 +3448,15 @@ fn unaddressed(why: &str) -> &str {
     }
 }
 
+/// Which operation left the flags a fused branch reads, which is what decides how carry and
+/// overflow come out of the operands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlagOp {
+    Add,
+    Sub,
+    Logic,
+}
+
 /// What each region exit site came from. Every one of them shuffles the register file through the
 /// dispatcher, and each cause is a different fix, so a run says how much of the shuffle is which:
 /// `KOINEVM_EXITS=1` prints the totals of the module being translated.
@@ -3565,6 +3574,31 @@ impl Bytes {
     }
 }
 
+/// The instruction name the byte report counts under.
+fn debug_name(insn: &Insn) -> String {
+    let d = format!("{insn:?}");
+    d.split([' ', '{', '(']).next().unwrap_or("?").to_string()
+}
+
+/// The branch a comparison can answer directly: the last two instructions of a block are a
+/// flag-setting instruction whose flags nothing else reads and the conditional branch that reads
+/// them. Returns the index of the branch and its condition.
+fn fused_branch(insns: &[(u64, Insn)], k: usize) -> Option<(usize, u32)> {
+    let last = insns.len().checked_sub(1)?;
+    if k + 1 != last {
+        return None;
+    }
+    let Insn::BCond { cond, .. } = insns[k + 1].1 else { return None };
+    let fusable = match insns[k].1 {
+        Insn::AddSubImm { setflags: true, .. }
+        | Insn::AddSubReg { setflags: true, .. }
+        | Insn::AddSubExt { setflags: true, .. } => true,
+        Insn::LogicalImm { opc: 3, .. } | Insn::LogicalReg { opc: 3, .. } => true,
+        _ => false,
+    };
+    fusable.then_some((k + 1, cond))
+}
+
 /// Whether the region holds a branch back to itself or before it, which is what makes it a loop
 /// rather than a run of blocks that ends in the dispatcher.
 fn loops(region: &Region) -> bool {
@@ -3630,6 +3664,14 @@ struct RegionEmitter<'a> {
     /// Where a body whose registers are its own locals writes them back before it leaves: the
     /// offsets the body recorded, filled in once the last write to the file is known.
     sync_outs: Vec<usize>,
+    /// The region's own flag liveness, which decides whether a flag write is work or waste and
+    /// whether a comparison can reach its branch without passing through the packed flag word.
+    facts: crate::ir::Flags,
+    /// Whether the flags the instruction being emitted writes are read again by nothing.
+    flags_dead: bool,
+    /// Set while emitting a flag-setting instruction that the branch after it consumes directly:
+    /// the flags are not written to the register file, the condition is answered here instead.
+    fuse: Option<u32>,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3663,6 +3705,7 @@ impl<'a> RegionEmitter<'a> {
             f.locals = scratch;
         }
         f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY, inline });
+        let facts = crate::ir::Flags::of(region);
         RegionEmitter {
             f,
             region,
@@ -3681,6 +3724,9 @@ impl<'a> RegionEmitter<'a> {
             spans: Vec::new(),
             fpcr_read: false,
             sync_outs: Vec::new(),
+            facts,
+            flags_dead: false,
+            fuse: None,
         }
     }
 
@@ -3808,7 +3854,10 @@ impl<'a> RegionEmitter<'a> {
         let insns = self.region.blocks[i].insns.clone();
         self.ret_pc = self.region.blocks[i].ret;
         let mut next = self.region.blocks[i].addr;
-        for (addr, insn) in insns {
+        let n = insns.len();
+        let mut k = 0;
+        while k < n {
+            let (addr, insn) = insns[k];
             next = addr + 4;
             if is_terminator(&insn) {
                 if self.layout.trace
@@ -3825,23 +3874,76 @@ impl<'a> RegionEmitter<'a> {
                 }
                 break;
             }
+            // A comparison in front of the branch that consumes it: the branch is answered from
+            // the operands, and the flag word is written only when a path after the branch reads
+            // it. `cmp; b.cond` is then one comparison, not a packed word and a mask.
+            if let Some((bc, cond)) = fused_branch(&insns, k) {
+                let (bc_addr, bc_insn) = insns[bc];
+                let Insn::BCond { offset, .. } = bc_insn else { unreachable!() };
+                let t = (bc_addr as i64 + offset) as u64;
+                let at = self.f.body.len();
+                let name = if self.bytes.report {
+                    Some(debug_name(&insn))
+                } else {
+                    None
+                };
+                // "Is it zero" is answered by the arithmetic itself, without the flag word and
+                // without the two temporaries the carry and overflow formulas need.
+                let fast = !self.facts.live_out[i] && (cond == 0 || cond == 1);
+                let r = if fast {
+                    self.emit_fused_zero(insn, cond == 1)
+                } else {
+                    self.fuse = Some(cond);
+                    self.flags_dead = !self.facts.live_out[i];
+                    let r = self.emit_insn(addr, insn);
+                    self.fuse = None;
+                    self.flags_dead = false;
+                    r
+                };
+                let n_guest = self.f.body.len() - at;
+                self.bytes.guest += n_guest;
+                if let Some(name) = name {
+                    let e = self.bytes.by_insn.entry(name).or_default();
+                    e.0 += 1;
+                    e.1 += n_guest;
+                    self.bytes.n_insns += 1;
+                }
+                match r {
+                    Ok(()) => {}
+                    Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
+                    Err(e) => return Err(e),
+                }
+                let at2 = self.f.body.len();
+                let nested = self.bytes.exit + self.bytes.poll;
+                self.open_if();
+                if t <= bc_addr {
+                    self.poll(t);
+                }
+                self.emit_jump(t);
+                self.close_if();
+                self.bytes.control +=
+                    (self.f.body.len() - at).saturating_sub(self.bytes.exit + self.bytes.poll - nested);
+                next = bc_addr + 4;
+                break;
+            }
             // An instruction the emitter cannot finish costs that instruction, not the region
             // around it: with `allow_undefined` the rest of the block still translates, and the
             // gap is recorded at the address it was raised for.
             let at = self.f.body.len();
             let name = if self.bytes.report {
-                let d = format!("{insn:?}");
-                Some(d.split([' ', '{', '(']).next().unwrap_or("?").to_string())
+                Some(debug_name(&insn))
             } else {
                 None
             };
+            self.flags_dead = self.facts.dead[i][k];
             let r = self.emit_insn(addr, insn);
-            let n = self.f.body.len() - at;
-            self.bytes.guest += n;
+            self.flags_dead = false;
+            let len = self.f.body.len() - at;
+            self.bytes.guest += len;
             if let Some(name) = name {
                 let e = self.bytes.by_insn.entry(name).or_default();
                 e.0 += 1;
-                e.1 += n;
+                e.1 += len;
                 self.bytes.n_insns += 1;
             }
             match r {
@@ -3849,6 +3951,7 @@ impl<'a> RegionEmitter<'a> {
                 Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
                 Err(e) => return Err(e),
             }
+            k += 1;
         }
         let n = self.region.blocks.len();
         let falls = i + 1 < n && self.region.blocks[i + 1].addr == next;
@@ -4651,6 +4754,12 @@ impl<'a> RegionEmitter<'a> {
 
     fn flags_addsub(&mut self, sf: bool, sub: bool) {
         let shift = if sf { 63 } else { 31 };
+        if self.flags_dead {
+            if let Some(cond) = self.fuse {
+                self.push_cond_flags(cond, if sub { FlagOp::Sub } else { FlagOp::Add }, sf);
+            }
+            return;
+        }
         self.flags_zd(sf);
         // C
         if sub {
@@ -4690,11 +4799,173 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(I64_AND);
         self.f.op(I64_OR);
         self.f.ls(32);
+        if let Some(cond) = self.fuse {
+            self.push_cond_flags(cond, if sub { FlagOp::Sub } else { FlagOp::Add }, sf);
+        }
     }
 
     fn flags_logic(&mut self, sf: bool) {
+        if self.flags_dead {
+            if let Some(cond) = self.fuse {
+                self.push_cond_flags(cond, FlagOp::Logic, sf);
+            }
+            return;
+        }
         self.flags_zd(sf);
         self.f.ls(32);
+        if let Some(cond) = self.fuse {
+            self.push_cond_flags(cond, FlagOp::Logic, sf);
+        }
+    }
+
+    // ---- flags answered from the operands, in the registers the instruction already filled
+    //
+    // A compare leaves its two operands in T1 and T2 and its result in T0, and the packed flag
+    // word is only a place to put the four bits for whatever asks later. When what asks is the
+    // branch the instruction sits in front of, the branch can be answered from those three values
+    // and the word is never written: `cmp x0, #1; b.ne` is then `T0 == 0` and nothing else.
+
+    fn push_flag_n(&mut self, sf: bool) {
+        // T0 is masked to the operation's width, so the sign is bit 63 of the value or bit 31 of
+        // the same value wrapped: testing the wrapped word always would read the wrong bit of a
+        // 64-bit result whose low half happens to be positive.
+        self.f.lg(L_T0);
+        if sf {
+            self.f.i64c(0);
+            self.f.op(I64_LT_S);
+        } else {
+            self.f.wrap_i64();
+            self.f.i32c(0);
+            self.f.op(I32_LT_S);
+        }
+    }
+
+    fn push_flag_z(&mut self) {
+        self.f.lg(L_T0);
+        self.f.op(I64_EQZ);
+    }
+
+    fn push_flag_c(&mut self, op: FlagOp, sf: bool) {
+        match op {
+            FlagOp::Logic => {
+                self.f.i32c(0);
+                return;
+            }
+            FlagOp::Sub => {
+                self.f.lg(L_T1);
+                self.f.lg(L_T2);
+                self.f.op(I64_GE_U);
+            }
+            FlagOp::Add => {
+                self.f.lg(L_T0);
+                self.f.lg(L_T1);
+                self.f.op(I64_LT_U);
+            }
+        }
+        let _ = sf;
+    }
+
+    fn push_flag_v(&mut self, op: FlagOp, sf: bool) {
+        match op {
+            FlagOp::Logic => {
+                self.f.i32c(0);
+                return;
+            }
+            FlagOp::Sub => {
+                self.f.lg(L_T1);
+                self.f.lg(L_T2);
+                self.f.op(I64_XOR);
+                self.f.lg(L_T1);
+                self.f.lg(L_T0);
+                self.f.op(I64_XOR);
+                self.f.op(I64_AND);
+            }
+            FlagOp::Add => {
+                self.f.lg(L_T1);
+                self.f.lg(L_T0);
+                self.f.op(I64_XOR);
+                self.f.lg(L_T2);
+                self.f.lg(L_T0);
+                self.f.op(I64_XOR);
+                self.f.op(I64_AND);
+            }
+        }
+        if sf {
+            self.f.i64c(0);
+            self.f.op(I64_LT_S);
+        } else {
+            self.f.wrap_i64();
+            self.f.i32c(0);
+            self.f.op(I32_LT_S);
+        }
+    }
+
+    /// The branch's condition, as an i32 on the stack, from the T0/T1/T2 the compare left.
+    fn push_cond_flags(&mut self, cond: u32, op: FlagOp, sf: bool) {
+        match cond {
+            0 => self.push_flag_z(),
+            1 => {
+                self.push_flag_z();
+                self.f.op(I32_EQZ);
+            }
+            2 => self.push_flag_c(op, sf),
+            3 => {
+                self.push_flag_c(op, sf);
+                self.f.op(I32_EQZ);
+            }
+            4 => self.push_flag_n(sf),
+            5 => {
+                self.push_flag_n(sf);
+                self.f.op(I32_EQZ);
+            }
+            6 => self.push_flag_v(op, sf),
+            7 => {
+                self.push_flag_v(op, sf);
+                self.f.op(I32_EQZ);
+            }
+            8 => {
+                self.push_flag_c(op, sf);
+                self.push_flag_z();
+                self.f.op(I32_EQZ);
+                self.f.op(I32_AND);
+            }
+            9 => {
+                self.push_flag_c(op, sf);
+                self.f.op(I32_EQZ);
+                self.push_flag_z();
+                self.f.op(I32_OR);
+            }
+            10 => {
+                self.push_flag_n(sf);
+                self.push_flag_v(op, sf);
+                self.f.op(I32_EQ);
+            }
+            11 => {
+                self.push_flag_n(sf);
+                self.push_flag_v(op, sf);
+                self.f.op(I32_EQ);
+                self.f.op(I32_EQZ);
+            }
+            12 => {
+                self.push_flag_n(sf);
+                self.push_flag_v(op, sf);
+                self.f.op(I32_EQ);
+                self.push_flag_z();
+                self.f.op(I32_EQZ);
+                self.f.op(I32_AND);
+            }
+            13 => {
+                self.push_flag_n(sf);
+                self.push_flag_v(op, sf);
+                self.f.op(I32_EQ);
+                self.f.op(I32_EQZ);
+                self.push_flag_z();
+                self.f.op(I32_OR);
+            }
+            _ => {
+                self.f.i32c(1);
+            }
+        }
     }
 
     /// a and b into T1/T2 as zero-extended i64, result into T0 masked to width.
@@ -4704,6 +4975,85 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(if sub { I64_SUB } else { I64_ADD });
         self.mask_w(sf);
         self.f.ls(L_T0);
+    }
+
+    /// The arithmetic of a flag-setting instruction whose flags the branch after it reads as "is
+    /// the result zero", which is what a loop counter and every `cmp` in front of `b.eq`/`b.ne`
+    /// asks: one computation, one store, one test, and the flag word never touched. This is the
+    /// shape the emitter spends most of its flag bytes on, so it is answered without the three
+    /// temporaries the general flag formulas need.
+    fn emit_fused_zero(&mut self, insn: Insn, ne: bool) -> Result<(), String> {
+        match insn {
+            Insn::AddSubImm { sf, sub, setflags: true, shift, imm, rn, rd } => {
+                let imm = if shift == 1 { imm << 12 } else { imm };
+                let imm = imm & if sf { u64::MAX } else { 0xffff_ffff };
+                self.get_sp(rn, sf);
+                self.to_i64(sf);
+                self.f.i64c(imm as i64);
+                self.f.op(if sub { I64_SUB } else { I64_ADD });
+            }
+            Insn::AddSubReg { sf, sub, setflags: true, shift, amount, rm, rn, rd } => {
+                self.get(rn, sf);
+                self.to_i64(sf);
+                self.push_shifted(rm, shift, amount, sf);
+                self.to_i64(sf);
+                self.f.op(if sub { I64_SUB } else { I64_ADD });
+            }
+            Insn::AddSubExt { sf, sub, setflags: true, extend, amount, rm, rn, rd } => {
+                self.get_sp(rn, sf);
+                self.to_i64(sf);
+                self.push_extended(rm, extend);
+                if amount != 0 {
+                    self.f.i64c(amount as i64);
+                    self.f.op(I64_SHL);
+                }
+                self.f.op(if sub { I64_SUB } else { I64_ADD });
+            }
+            Insn::LogicalImm { sf, opc: 3, imm, rn, rd } => {
+                self.get(rn, sf);
+                self.push_imm(imm, sf);
+                self.f.op(if sf { I64_AND } else { I32_AND });
+                self.to_i64(sf);
+                return self.fused_zero_tail(sf, rd, ne);
+            }
+            Insn::LogicalReg { sf, opc: 3, invert, shift, amount, rm, rn, rd } => {
+                self.get(rn, sf);
+                self.push_shifted(rm, shift, amount, sf);
+                if invert {
+                    self.push_imm(self.width_mask(sf) as u64, sf);
+                    self.f.op(if sf { I64_XOR } else { I32_XOR });
+                }
+                self.f.op(if sf { I64_AND } else { I32_AND });
+                self.to_i64(sf);
+                return self.fused_zero_tail(sf, rd, ne);
+            }
+            _ => return Err(format!("not a fused comparison at 0x{:x}", self.cur_pc)),
+        }
+        // The width is applied once here, so what the register file keeps is the zero-extended
+        // value every other write keeps, and the test and the store read the same local.
+        let (sf, rd) = match insn {
+            Insn::AddSubImm { sf, rd, .. }
+            | Insn::AddSubReg { sf, rd, .. }
+            | Insn::AddSubExt { sf, rd, .. } => (sf, rd),
+            _ => unreachable!(),
+        };
+        self.mask_w(sf);
+        self.fused_zero_tail(sf, rd, ne)
+    }
+
+    fn fused_zero_tail(&mut self, _sf: bool, rd: u32, ne: bool) -> Result<(), String> {
+        // Nothing to keep in a temporary: the result the register file must hold is the same value
+        // the branch tests, so a destination that is not XZR reads it back from where it was just
+        // written. `cmp`, which has no destination at all, tests it in place.
+        if rd != 31 {
+            self.f.ls(rd);
+            self.f.lg(rd);
+        }
+        self.f.op(I64_EQZ);
+        if ne {
+            self.f.op(I32_EQZ);
+        }
+        Ok(())
     }
 
     // ---- shifts and extensions

@@ -1,6 +1,7 @@
 mod decode;
 mod elf;
 mod emit;
+mod ir;
 mod wasm;
 
 use std::io::Write;
