@@ -624,7 +624,11 @@ export class Mach {
 
   growTo(want) {
     if (want <= this.table.length) return;
-    this.table.grow(want - this.table.length);
+    // Twice what is asked for: a table grows by one page's regions at a time as a program runs,
+    // and every growth copies the whole table. Doubling turns 630 copies of a growing table into
+    // a dozen, and the unused slots hold nothing that a dispatch word can name.
+    const to = Math.max(want, this.table.length * 2, 64);
+    this.table.grow(to - this.table.length);
   }
 
   async translateAndResume(pc) {
