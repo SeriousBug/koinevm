@@ -119,9 +119,8 @@ pays:
 | `git --version`, session | 246 ms | 240 ms |
 
 And the workload the rest of this section is measured on, `/tmp/work.py`, in the same alternating
-way, three runs of each: 2234 ms of guest time before the one-memory work, 1837 ms after it, so
-18%. `python3 -c pass` cost 407 ms of guest time then and costs about 330 now; a three-million
-iteration `while` loop went from 2135 to 1779 ms.
+way, three runs of each: 2234 ms of guest time before the one-memory work, 1713 ms after all of it,
+so 23%. A three-million iteration `while` loop went from 2135 to 1726 ms over the same span.
 
 The shape of it: the kernels a pass can see through moved 20% to 40%, and CPython moved 18% once
 the checks above landed. CPython is still about 18x native on this workload, and what is left is
@@ -135,7 +134,7 @@ guest's own CPU time becomes.
 
 | `/tmp/work.py`, guest time | |
 |---|---:|
-| as it stands | 1800 ms |
+| as it stands | 1713 ms |
 | with the bound gone (unsound, measured only) | 1697 ms, so 6% |
 | with the page table's byte never read (unsound, measured only) | 1200 ms, so 33% |
 | with the preemption poll gone (unsound, measured only) | 1782 ms, so 1% |
@@ -155,7 +154,9 @@ otherwise a pointer chase. What cut it down:
   return to a block in the middle.
 * **A permission is one bit.** The table's byte already says which of read and write a page allows,
   and each implies the page is mapped, so the test is `b & bit` and a branch rather than an `and`, a
-  compare and a mask.
+  compare and a mask. What it does *not* want is to be a function: a call to a per-shape check
+  helper is 39% slower (2472 against 1777), because a call and its two arguments cost more than the
+  twenty operations it replaces.
 * **The preemption poll** is 1% of this workload: a backward branch opens with a budget decrement
   and a branch, and the budget is a local because a global would be a memory round trip per
   iteration. Cutting it needs the dispatcher to check the budget, so that a loop which leaves the
@@ -172,11 +173,11 @@ through a class with methods, throws and catches, sorts, formats, serialises wit
 
 | `/tmp/work.py` | native | guest |
 |---|---:|---:|
-| CPU in the program | 102 ms | 1870 ms, 18x |
-| session wall clock | 119 ms | 2600 ms |
-| of which translating 630 pages | - | 730 ms, 28% |
+| CPU in the program | 102 ms | 1730 ms, 17x |
+| session wall clock | 119 ms | 2410 ms |
+| of which translating 630 pages | - | 680 ms, 28% |
 
-That is the shape of what is left: the guest's own code is 18x native and it is two thirds of the
+That is the shape of what is left: the guest's own code is 17x native and it is two thirds of the
 wall clock, so the emitter is still the first target; but a program that reaches much of its own
 code pays a quarter of its wall clock for code that did not exist when it started, and a native run
 never pays that at all.
