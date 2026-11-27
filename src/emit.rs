@@ -60,13 +60,17 @@ pub const L_POLL: u32 = L_S0 + 1;
 /// the probe is at.
 pub const L_TA: u32 = L_POLL + 1;
 pub const L_TB: u32 = L_TA + 1;
-/// Whether the access being emitted is inside the address space, as the value the fused check
-/// keeps while it reads the page table: an address past the end has no page entry, and asking for
-/// the entry of page zero instead is what makes one test answer both questions.
-pub const L_PGN: u32 = L_TB + 1;
+/// Where a group of stores keeps the answer to the page check it shares with the rest of the group:
+/// 1 when the pages the group can reach do not allow a write. A group of loads needs no flag,
+/// because its pages are checked before the first of its accesses; a block can have several groups
+/// live at once, one per base register it interleaves.
+pub const L_HV: u32 = L_TB + 1;
+pub const HOIST_SLOTS: u32 = 4;
+/// The page-table byte of the two pages a group can reach, where it is asked for once.
+pub const L_TR: u32 = L_HV + HOIST_SLOTS;
 /// Where the page table starts. A region loads it once: the address is above 16 GiB, so as an
 /// immediate it costs nine bytes at every access that names it.
-pub const L_PB: u32 = L_PGN + 1;
+pub const L_PB: u32 = L_TR + 1;
 /// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
 /// global each. wasm passes parameters by value, so a region that carried them in its signature
 /// paid about 21 ns of shuffling at every call; as globals they cost a load or a store where they
@@ -924,6 +928,40 @@ fn writes_gpr(insn: &Insn, r: u32) -> bool {
         // A call leaves the return address, whichever register it then uses.
         Insn::Bl { .. } | Insn::Blr { .. } => r == 30,
         _ => false,
+    }
+}
+
+/// The same, without the doubt a writeback form has to keep: a signed or unsigned offset access
+/// leaves its base alone, and only a destination register that is the base changes it. The
+/// multi-register forms are the other way round: they write nothing back unless they are asked to.
+fn writes_flat(insn: &Insn, r: u32) -> bool {
+    match *insn {
+        Insn::LoadStore { is_load, mode: LsMode::Unsigned | LsMode::Unscaled, rt, .. } => {
+            is_load && rt == r
+        }
+        Insn::LoadStorePair { is_load, mode: PairMode::Offset, rt, rt2, .. } => {
+            is_load && (rt == r || rt2 == r)
+        }
+        Insn::VecStruct { post: Some(_), rn, .. }
+        | Insn::VecLd1 { post: Some(_), rn, .. }
+        | Insn::VecLd1r { post: Some(_), rn, .. }
+        | Insn::VecLane { post: Some(_), rn, .. } => rn == r,
+        _ => writes_gpr(insn, r),
+    }
+}
+
+/// The address an instruction accesses, when it is one register and a constant offset and the
+/// instruction writes nothing back: the shape two accesses can share a page check over. A pair is
+/// one access, because its two halves adjoin.
+fn access_shape(insn: &Insn) -> Option<(u32, i64, u64, bool)> {
+    match *insn {
+        Insn::LoadStore { size, is_load, mode: LsMode::Unsigned | LsMode::Unscaled, offset, rn, .. } => {
+            Some((rn, offset, 1u64 << size, !is_load))
+        }
+        Insn::LoadStorePair { is_load, mode: PairMode::Offset, offset, rn, width, .. } => {
+            Some((rn, offset, 2 * (width as u64 / 8), !is_load))
+        }
+        _ => None,
     }
 }
 
@@ -3231,6 +3269,33 @@ struct RegionEmitter<'a> {
     /// asking: a stack address is inside it by the guard's own arithmetic, and a page the image's
     /// `adrp` names is an address this translation read out of the guest's own code.
     range_ok: bool,
+    /// The group of accesses the instruction being emitted belongs to, when the block planned one
+    /// that answers for it.
+    group: Option<Hoist>,
+}
+
+/// A page check that several of a block's accesses share: accesses through one base register, with
+/// one permission between them, whose addresses all lie inside two pages. The pages the group can
+/// reach are the pages its accesses can land in, because an address between the two is in one of
+/// them, so the group asks the table once instead of asking per access.
+#[derive(Clone, Copy)]
+struct Hoist {
+    rn: u32,
+    /// The offsets from the base that the group's accesses reach, first byte to last.
+    lo: i64,
+    hi: i64,
+    /// The permission the group's accesses ask. A group is one permission, because a read and a
+    /// write to the same page ask different questions of it.
+    write: bool,
+    /// The flag a group of stores leaves its answer in, which its accesses then test. A group of
+    /// loads has none: its pages are checked before the first of its accesses, and a load that did
+    /// not happen leaves nothing behind, so it costs its accesses nothing at all.
+    slot: Option<u32>,
+    /// Whether the group's check answered the range question for every address in it, which is
+    /// what lets its accesses skip the comparison against the address space.
+    bounds: bool,
+    /// The last instruction the check answers for.
+    end: usize,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3246,7 +3311,7 @@ impl<'a> RegionEmitter<'a> {
         let mut f = Func::new(ids.ty_region);
         let mut scratch = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32, I32,
-            I32, I32, I64,
+            I32, I32, I32, I32, I32, I32, I64,
         ];
         // Carrying the file in the function's own locals pays over a loop that repeats, and only
         // there: the move costs one instruction per register it touches, twice, and the accesses it
@@ -3292,6 +3357,7 @@ impl<'a> RegionEmitter<'a> {
             proved: false,
             sp_at: None,
             range_ok: false,
+            group: None,
             region_loops: loops(region),
         }
     }
@@ -3453,6 +3519,8 @@ impl<'a> RegionEmitter<'a> {
         self.ret_pc = self.region.blocks[i].ret;
         self.block = i;
         self.sp_at = self.frame.deltas[i];
+        let (hoist_at, hoist_use) = self.plan_hoists(&insns);
+        self.sp_at = self.frame.deltas[i];
         let mut next = self.region.blocks[i].addr;
         let n = insns.len();
         let mut k = 0;
@@ -3534,9 +3602,15 @@ impl<'a> RegionEmitter<'a> {
             } else {
                 None
             };
+            self.group = hoist_use[k];
+            if let Some(h) = hoist_at[k] {
+                self.cur_pc = addr;
+                self.emit_hoist(&h);
+            }
             self.flags_dead = self.facts.dead[i][k];
             let r = self.emit_insn(addr, insn);
             self.flags_dead = false;
+            self.group = None;
             let len = self.f.body.len() - at;
             self.bytes.guest += len;
             if let Some(name) = name {
@@ -4955,8 +5029,27 @@ impl<'a> RegionEmitter<'a> {
         if self.proved {
             return;
         }
-        if !self.range_ok {
+        // The group this access belongs to asked about the pages it can reach, and about the range
+        // its addresses are in, before the first of its accesses.
+        let group = self.group.filter(|h| h.write == write);
+        if !self.range_ok && !group.is_some_and(|h| h.bounds) {
             self.check_byte(addr, size);
+        }
+        if let Some(group) = group {
+            // A group of loads has already trapped if its pages were not readable, so its accesses
+            // have nothing left to ask. A group of stores kept its answer, because a store that ran
+            // before the fault would have left what the guest sees changed.
+            if let Some(slot) = group.slot {
+                self.f.lg(L_HV + slot);
+                self.open_if();
+                self.f.i32c(trap::WRITE);
+                self.f.lg(addr);
+                self.f.i32c(self.cur_pc as i32);
+                self.f.call(self.ids.trap);
+                self.f.op(UNREACHABLE);
+                self.close_if();
+            }
+            return;
         }
         // The entry of the page the access starts in, and - for an access that can run past it -
         // the entry of the page its last byte lands in, which is the one after it when it does
@@ -4980,6 +5073,151 @@ impl<'a> RegionEmitter<'a> {
         self.f.call(self.ids.trap);
         self.f.op(UNREACHABLE);
         self.close_if();
+    }
+
+    /// The page checks the block's accesses can share, one group per base register and permission,
+    /// and which of them answers which access.
+    fn plan_hoists(&mut self, insns: &[(u64, Insn)]) -> (Vec<Option<Hoist>>, Vec<Option<Hoist>>) {
+        let n = insns.len();
+        let mut emit: Vec<Option<Hoist>> = vec![None; n];
+        let mut answered: Vec<Option<Hoist>> = vec![None; n];
+        // The accesses a group can be built from: the frame proof answers the rest for nothing, and
+        // an access that writes its own base names a different address from the next instruction
+        // on, so it can end a group but not join one.
+        let mut shapes: Vec<Option<(u32, i64, u64, bool)>> = vec![None; n];
+        let mut sp = self.frame.deltas[self.block];
+        for k in 0..n {
+            let (addr, insn) = &insns[k];
+            self.cur_pc = *addr;
+            self.sp_at = sp;
+            if let Some((rn, off, width, write)) = access_shape(insn) {
+                if !writes_flat(insn, rn) && !self.frame_covers(rn, off, width) {
+                    shapes[k] = Some((rn, off, width, write));
+                }
+            }
+            if let Some(Some(step)) = crate::ir::sp_step(insn) {
+                sp = sp.map(|d| d + step);
+            }
+        }
+        let mut groups: Vec<Hoist> = Vec::new();
+        let mut held: Vec<Option<usize>> = vec![None; HOIST_SLOTS as usize];
+        for k in 0..n {
+            let Some((rn, off, width, write)) = shapes[k] else { continue };
+            if answered[k].is_some() {
+                continue;
+            }
+            // The stretch the group can reach: until the block writes the register it goes through,
+            // or takes a branch.
+            let mut end = n;
+            for j in k + 1..n {
+                if is_terminator(&insns[j].1) || writes_flat(&insns[j].1, rn) {
+                    end = j;
+                    break;
+                }
+            }
+            let mut lo = off;
+            let mut hi = off + width as i64 - 1;
+            let mut members = vec![k];
+            let mut bounds = false;
+            for j in k..end {
+                let addr = &insns[j].0;
+                if let Some((rn2, off2, w2, write2)) = shapes[j] {
+                    if rn2 != rn || write2 != write || answered[j].is_some() {
+                        continue;
+                    }
+                    let hi2 = off2 + w2 as i64 - 1;
+                    if j > k && hi.max(hi2) - lo.min(off2) >= 4096 {
+                        continue;
+                    }
+                    if j > k {
+                        members.push(j);
+                    }
+                    lo = lo.min(off2);
+                    hi = hi.max(hi2);
+                }
+                self.cur_pc = *addr;
+                if !self.range_proved(rn, 2) {
+                    bounds = true;
+                }
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            // A group of stores needs a flag of its own to keep its answer in until its last
+            // access; a group of loads keeps nothing.
+            let slot = if write {
+                let free = (0..HOIST_SLOTS as usize).find(|&s| match held[s] {
+                    None => true,
+                    Some(g) => groups[g].end < k,
+                });
+                match free {
+                    Some(s) => Some(s as u32),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            let group = Hoist {
+                rn,
+                lo,
+                hi,
+                write,
+                slot,
+                bounds,
+                end: *members.last().unwrap(),
+            };
+            if let Some(s) = slot {
+                held[s as usize] = Some(groups.len());
+            }
+            groups.push(group);
+            emit[k] = Some(group);
+            for m in members {
+                answered[m] = Some(group);
+            }
+        }
+        (emit, answered)
+    }
+
+    /// The page check a group shares, before the first of its accesses: the one comparison against
+    /// the address space the group needs, the two pages it can reach, and then either the trap that
+    /// answers a group of loads at once or the flag a group of stores asks at each of its accesses.
+    fn emit_hoist(&mut self, h: &Hoist) {
+        if h.bounds {
+            // The highest byte the group reaches is the highest any of its accesses reaches, so one
+            // comparison answers the range for all of them.
+            self.addr_base_off(h.rn, h.hi);
+            self.check_byte(L_T1, 1);
+        }
+        self.addr_base_off(h.rn, h.lo);
+        self.pte_byte(L_T1, 0);
+        if h.hi != h.lo {
+            self.f.ls(L_TR);
+            self.addr_base_off(h.rn, h.hi);
+            self.pte_byte(L_T1, 0);
+            self.f.lg(L_TR);
+            self.f.op(I32_AND);
+        }
+        match h.slot {
+            None => {
+                self.f.i32c(pte::READABLE as i32);
+                self.f.op(I32_AND);
+                self.f.op(I32_EQZ);
+                self.open_if();
+                self.f.i32c(trap::READ);
+                self.addr_base_off(h.rn, h.lo);
+                self.f.lg(L_T1);
+                self.f.i32c(self.cur_pc as i32);
+                self.f.call(self.ids.trap);
+                self.f.op(UNREACHABLE);
+                self.close_if();
+            }
+            Some(slot) => {
+                self.f.i32c(pte::WRITABLE as i32);
+                self.f.op(I32_AND);
+                self.f.op(I32_EQZ);
+                self.f.ls(L_HV + slot);
+            }
+        }
     }
 
     /// The page table byte of the page `off` bytes past `addr`, on the stack as an i32.
