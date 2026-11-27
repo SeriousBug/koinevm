@@ -4970,11 +4970,9 @@ impl<'a> RegionEmitter<'a> {
         // A mapped page is readable only if its mapping allows it, and writable only if it allows
         // that, so one bit answers the question the access asks: a read asks for the read bit and
         // a write for the write bit.
-        let need = if write { pte::STORE as i32 } else { pte::LOAD as i32 };
-        self.f.i32c(need);
+        self.f.i32c(if write { pte::WRITABLE as i32 } else { pte::READABLE as i32 });
         self.f.op(I32_AND);
-        self.f.i32c(need);
-        self.f.op(I32_NE);
+        self.f.op(I32_EQZ);
         self.open_if();
         self.f.i32c(if write { trap::WRITE } else { trap::READ });
         self.f.lg(addr);
