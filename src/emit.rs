@@ -3408,8 +3408,8 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(I64_SHR_U);
         self.f.op(I64_ADD);
         if self.frame_proof() {
-            // The frame the proof covers is the stack pointer's own page and the one below it, so
-            // the guard proves both.
+            // The frame the proof covers is the stack pointer's own page and the one below it, and
+            // the one above it where the body names a slot there.
             self.f.lt(L_T4);
             self.f.mem(I32_LOAD8_U, 0, 0);
             self.f.i32c(pte::WRITABLE as i32);
