@@ -16,7 +16,6 @@
 
 use crate::decode::{Insn, LsMode, PairMode};
 use crate::emit::Region;
-use std::collections::BTreeSet;
 
 /// Instructions that read the condition flags. `csel` and its family read them, and so does a
 /// conditional branch, and the two carry the read forward in different ways: a `csel` is an
@@ -62,8 +61,6 @@ pub fn clobbers_flags(i: &Insn) -> bool {
 pub struct Flags {
     pub live_out: Vec<bool>,
     pub dead: Vec<Vec<bool>>,
-    /// `live_in[i]`: a path into block `i` reads the flags before anything writes them.
-    pub live_in: Vec<bool>,
 }
 
 impl Flags {
@@ -142,7 +139,7 @@ impl Flags {
             }
             dead.push(d);
         }
-        Flags { live_out, dead, live_in }
+        Flags { live_out, dead }
     }
 }
 
@@ -174,47 +171,6 @@ fn successors(region: &Region) -> Vec<Vec<(Option<usize>, bool)>> {
         out.push(v);
     }
     out
-}
-
-/// A frame slot the region can reach without checking the page table: `sp + offset`, where the
-/// region's entry guard proved the page holding the entry stack pointer is mapped and writable,
-/// and nothing in the region can unmap it. A region with a syscall in it can, so no slot is safe
-/// there; a call re-enters through the dispatcher, which runs the guard again for the callee.
-pub struct StackProof {
-    /// The page the entry guard proved, as the offset a stack address has to stay inside.
-    pub page: u64,
-    /// Whether this region holds a syscall, which is the only thing that can unmap the stack
-    /// under a body that is already running.
-    pub holds_syscall: bool,
-}
-
-impl StackProof {
-    pub fn of(region: &Region) -> StackProof {
-        let mut holds_syscall = false;
-        for b in &region.blocks {
-            for (_, insn) in &b.insns {
-                holds_syscall |= matches!(insn, Insn::Svc);
-            }
-        }
-        StackProof { page: 1 << 12, holds_syscall }
-    }
-
-    /// Whether an access at `sp + offset` is inside the page the entry guard proved. The offset is
-    /// measured from the entry stack pointer, which is what the guard loaded: sp only moves by
-    /// constants inside a region, and a region whose sp is not a constant in front of the access
-    /// does not get the proof at all.
-    pub fn covers(&self, offset: i64, width: u64) -> bool {
-        if self.holds_syscall {
-            return false;
-        }
-        let Some(end) = offset.checked_add(width as i64) else { return false };
-        offset >= -(self.page as i64) / 2 && end <= self.page as i64
-    }
-}
-
-/// The addresses a region's blocks start at, which is what a dispatch slip names.
-pub fn block_starts(region: &Region) -> BTreeSet<u64> {
-    region.blocks.iter().map(|b| b.addr).collect()
 }
 
 /// A region's stack frame, as far as a page-table check is concerned.

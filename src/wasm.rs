@@ -680,6 +680,7 @@ impl Func {
         uleb(&mut self.body, default as u64);
         self
     }
+    #[allow(dead_code)]
     pub fn ret(&mut self) -> &mut Self {
         self.body.push(op::RETURN);
         self
@@ -696,6 +697,7 @@ impl Func {
         self.op(op::I64_EXTEND_I32_U);
         self.mem(o, align_log2, offset)
     }
+    #[allow(dead_code)]
     pub fn simd_mem_wide(&mut self, o: u32, align_log2: u32, offset: u64) -> &mut Self {
         self.op(op::I64_EXTEND_I32_U);
         self.simd_mem(o, align_log2, offset)

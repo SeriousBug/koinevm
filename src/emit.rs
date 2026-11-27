@@ -1027,33 +1027,6 @@ fn dispatch_targets(insns: &BTreeMap<u64, Insn>, images: &[&Elf]) -> HashMap<u64
     out
 }
 
-/// Every access shape, in the order `Access::index` numbers them.
-const ACCESS_SHAPES: [Access; N_ACCESS] = [
-    Access::Load8U,
-    Access::Load16U,
-    Access::Load32,
-    Access::Load64,
-    Access::Load8S64,
-    Access::Load16S64,
-    Access::Load32S64,
-    Access::Load8S32,
-    Access::Load16S32,
-    Access::Store8,
-    Access::Store16,
-    Access::Store32,
-    Access::Store64,
-    Access::VLoad128,
-    Access::VLoad64,
-    Access::VLoad32,
-    Access::VStore128,
-    Access::VStore64,
-    Access::VStore32,
-    Access::VLoad8Splat,
-    Access::VLoad16Splat,
-    Access::VLoad32Splat,
-    Access::VLoad64Splat,
-];
-
 /// Everything a module needs before its region bodies: the types, the two host imports and the
 /// helpers the bodies call. A page translated later repeats this exactly, so a function emitted in
 /// one module and a function emitted in the other see the same signatures and helper ids.
@@ -1461,8 +1434,6 @@ enum Access {
     VLoad64Splat,
 }
 
-const N_ACCESS: usize = 23;
-
 /// The value a store carries, as the place it can be read from inside a branch.
 #[derive(Clone, Copy)]
 enum StoreValue {
@@ -1477,58 +1448,13 @@ struct AccessShape {
     op: u32,
     align: u32,
     width: u64,
-    /// The wasm type the access carries: a load's result, or a store's value.
-    value: u8,
-    store: bool,
     vector: bool,
 }
 
 impl Access {
-    fn index(self) -> usize {
-        match self {
-            Access::Load8U => 0,
-            Access::Load16U => 1,
-            Access::Load32 => 2,
-            Access::Load64 => 3,
-            Access::Load8S64 => 4,
-            Access::Load16S64 => 5,
-            Access::Load32S64 => 6,
-            Access::Load8S32 => 7,
-            Access::Load16S32 => 8,
-            Access::Store8 => 9,
-            Access::Store16 => 10,
-            Access::Store32 => 11,
-            Access::Store64 => 12,
-            Access::VLoad128 => 13,
-            Access::VLoad64 => 14,
-            Access::VLoad32 => 15,
-            Access::VStore128 => 16,
-            Access::VStore64 => 17,
-            Access::VStore32 => 18,
-            Access::VLoad8Splat => 19,
-            Access::VLoad16Splat => 20,
-            Access::VLoad32Splat => 21,
-            Access::VLoad64Splat => 22,
-        }
-    }
-
     fn shape(self) -> AccessShape {
-        let scalar = |op, align, width, value, store| AccessShape {
-            op,
-            align,
-            width,
-            value,
-            store,
-            vector: false,
-        };
-        let vector = |op, align, width, store| AccessShape {
-            op,
-            align,
-            width,
-            value: V128,
-            store,
-            vector: true,
-        };
+        let scalar = |op, align, width, _value, _store| AccessShape { op, align, width, vector: false };
+        let vector = |op, align, width, _store| AccessShape { op, align, width, vector: true };
         match self {
             Access::Load8U => scalar(I32_LOAD8_U as u32, 0, 1, I32, false),
             Access::Load16U => scalar(I32_LOAD16_U as u32, 1, 2, I32, false),
@@ -3587,7 +3513,6 @@ impl<'a> RegionEmitter<'a> {
                     Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
                     Err(e) => return Err(e),
                 }
-                let at2 = self.f.body.len();
                 let nested = self.bytes.exit + self.bytes.poll;
                 self.open_if();
                 if t <= bc_addr {
@@ -4045,7 +3970,6 @@ impl<'a> RegionEmitter<'a> {
         // The budget a backward branch draws on: a dispatch loop is the one kind of loop that never
         // reaches a branch of its own, and a thread that never hands the host back would keep the
         // machine from switching to another one or delivering a signal.
-        if std::env::var_os("KOINEVM_NOPOLL2").is_none() {
         self.f.lg(L_POLL);
         self.f.i32c(1);
         self.f.op(I32_SUB);
@@ -4068,7 +3992,6 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(RETURN);
         self.close_if();
         self.close_if();
-        }
         let depth = self.open - 1;
         self.f.br(depth);
         self.close_if();
@@ -4321,7 +4244,6 @@ impl<'a> RegionEmitter<'a> {
     /// the control flow graph splits. Leaving by returning a pc is the same exit a syscall takes, so
     /// the host answers it with a pc of its own choosing.
     fn poll(&mut self, target: u64) {
-        if std::env::var_os("KOINEVM_NOPOLL").is_some() { return; }
         // The run stops here and the host resumes at the target, which the dispatcher is then given.
         self.exits.poll += 1;
         self.f.mark();
@@ -4834,7 +4756,7 @@ impl<'a> RegionEmitter<'a> {
     /// temporaries the general flag formulas need.
     fn emit_fused_zero(&mut self, insn: Insn, ne: bool) -> Result<(), String> {
         match insn {
-            Insn::AddSubImm { sf, sub, setflags: true, shift, imm, rn, rd } => {
+            Insn::AddSubImm { sf, sub, setflags: true, shift, imm, rn, .. } => {
                 let imm = if shift == 1 { imm << 12 } else { imm };
                 let imm = imm & if sf { u64::MAX } else { 0xffff_ffff };
                 self.get_sp(rn, sf);
@@ -4842,14 +4764,14 @@ impl<'a> RegionEmitter<'a> {
                 self.f.i64c(imm as i64);
                 self.f.op(if sub { I64_SUB } else { I64_ADD });
             }
-            Insn::AddSubReg { sf, sub, setflags: true, shift, amount, rm, rn, rd } => {
+            Insn::AddSubReg { sf, sub, setflags: true, shift, amount, rm, rn, .. } => {
                 self.get(rn, sf);
                 self.to_i64(sf);
                 self.push_shifted(rm, shift, amount, sf);
                 self.to_i64(sf);
                 self.f.op(if sub { I64_SUB } else { I64_ADD });
             }
-            Insn::AddSubExt { sf, sub, setflags: true, extend, amount, rm, rn, rd } => {
+            Insn::AddSubExt { sf, sub, setflags: true, extend, amount, rm, rn, .. } => {
                 self.get_sp(rn, sf);
                 self.to_i64(sf);
                 self.push_extended(rm, extend);
@@ -5003,7 +4925,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn check_byte(&mut self, addr: u32, size: u64) {
-        if !self.layout.bounds_check || std::env::var_os("KOINEVM_NORANGE").is_some() {
+        if !self.layout.bounds_check {
             return;
         }
         self.f.lg(addr);
@@ -5028,7 +4950,6 @@ impl<'a> RegionEmitter<'a> {
     /// table entry that is not there, which is a wasm trap rather than the fault the guest's own
     /// errno asks for.
     fn check_access(&mut self, addr: u32, size: u64, write: bool) {
-        if std::env::var_os("KOINEVM_NOCHECK").is_some() { return; }
         // The frame proof: the region's entry checked the pages this access is in, and nothing
         // since then can have changed them.
         if self.proved {
