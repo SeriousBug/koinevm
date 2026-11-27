@@ -961,6 +961,9 @@ fn access_shape(insn: &Insn) -> Option<(u32, i64, u64, bool)> {
         Insn::LoadStorePair { is_load, mode: PairMode::Offset, offset, rn, width, .. } => {
             Some((rn, offset, 2 * (width as u64 / 8), !is_load))
         }
+        Insn::VecLoadStore { width, is_load, mode: LsMode::Unsigned | LsMode::Unscaled, offset, rn, .. } => {
+            Some((rn, offset, width as u64, !is_load))
+        }
         _ => None,
     }
 }

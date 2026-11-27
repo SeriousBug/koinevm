@@ -134,14 +134,16 @@ guest's own CPU time becomes.
 
 | `/tmp/work.py`, guest time | |
 |---|---:|
-| as it stands | 1713 ms |
+| as it stands | 1670 ms |
 | with the bound gone (unsound, measured only) | 1697 ms, so 6% |
-| with the page table's byte never read (unsound, measured only) | 1200 ms, so 33% |
+| with the page table's byte never read (unsound, measured only) | see below |
 | with the preemption poll gone (unsound, measured only) | 1782 ms, so 1% |
 
-The page table's byte is the biggest single thing an access does, and it is one `load8` plus an
-`and` and a test: what costs is that it is there at all, on every access, in a program that is
-otherwise a pointer chase. What cut it down:
+The page table's byte was the biggest single thing an access did, one `load8` plus an `and` and a
+test, on every access, in a program that is otherwise a pointer chase. Measured on the tree before
+the run hoist: removing the load and its address arithmetic was 350 ms of 1733, and removing the
+test and the branch as well was another 325, so the whole check was 29% of the run. What cut it
+down:
 
 * **The chunk test is gone.** It asked which of the address space's 4 GiB memories an address was
   in, and one memory addressed by the guest's own 64-bit address has no such question. That was 27%
@@ -152,6 +154,16 @@ otherwise a pointer chase. What cut it down:
   syscall or computed jump in it, which excludes every region a real program is hot in; it can be
   granted to any region, because the guard runs on every entry the dispatcher makes, including its
   return to a block in the middle.
+* **A block asks once for a group of accesses.** Accesses through one base register, with one
+  permission between them, whose addresses all lie inside two pages, are one question: the pages
+  the group can reach are the pages its accesses can land in, because an address between the two is
+  in one of them. A group of loads is checked before its first access and its accesses then cost
+  nothing at all - a load that did not happen leaves nothing behind. A group of stores keeps its
+  answer in a local and each of its accesses tests that instead, because a store that ran before the
+  fault would have changed what the guest sees. The one comparison against the address space goes
+  with it. That is the `mem` kernel from 183.7 to 101.8 ms, and a real program from 1786 to 1670,
+  where the groups cover 32% of the accesses and the frame proof another 30%; what is left of the
+  page table is 5.5% of the run.
 * **A permission is one bit.** The table's byte already says which of read and write a page allows,
   and each implies the page is mapped, so the test is `b & bit` and a branch rather than an `and`, a
   compare and a mask. What it does *not* want is to be a function: a call to a per-shape check
@@ -211,7 +223,16 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
    asked about in a local, which is sound because the table cannot change while a region runs (its
    only way out is a tail call). Tried and rejected: one branchless test for the bound and the
    permission together, which is 2218 ms against 1992 - the arithmetic costs more than the branch
-   it saves.
+   it saves. Landed: the run hoist under "what an access costs", which asked the table once per
+   group of accesses instead. Also tried and rejected, all measured by alternating whole runs, since
+   this machine moves a number by 10% on its own:
+   the table's base as the `memarg` offset of the load, so no add names it (1824 against 1733: an
+   `i64` offset above 4 GiB stops folding into the addressing mode and becomes a constant to
+   materialise); the address kept on the wasm stack instead of a local per access (1669 against
+   1675: TurboFan already handles the local); and a statically known address, from the `adrp` the
+   block resolved, written as a constant instead of a register and an add (1665 against 1675, and
+   the kernels did not move: a constant above 4 GiB is two instructions, which is what the register
+   read and the add cost).
 2. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
    interpreter's bytecode dispatch compiles to, and CPython builds its target table at run time, so
    the translator cannot read it and `emit_dispatch` has no map to consult. Every bytecode is then
@@ -269,3 +290,12 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
 * `KOINEVM_BYTES=1` still prints where a region's bytes went, `KOINEVM_EXITS=1` where its exits are,
   and `KOINEVM_USAGE=1` says how much of a run's wall clock was the guest and how much was code that
   had to be translated before the guest could run it.
+* Every region carries a name section entry with the address of its first block, and the dispatcher
+  carries its own name, so `node --prof` and `node --print-wasm-code` say which guest code a run
+  spent its time in instead of printing an index into a module: a python run is 18% in one region
+  (`_PyEval_EvalFrameDefault`), 7% in the dispatcher, 3% in libc, and the rest spread over hundreds
+  of regions.
+* A profile of the guest's own code is the only way to see what an access costs in machine
+  instructions, because the answer is the engine's: `--print-wasm-code` on a `mem` kernel shows
+  `cmp`/`b.hs` in front of every load. That is `memory64`'s bounds check, one per wasm access, and
+  no flag of this tree can remove it.
