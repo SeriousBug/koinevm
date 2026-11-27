@@ -236,7 +236,13 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
    block resolved, written as a constant instead of a register and an add (1665 against 1675, and
    the kernels did not move: a constant above 4 GiB is two instructions, which is what the register
    read and the add cost).
-2. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
+2. **A dispatch slot for the pc a `br` names, without the probe.** Measured first, and it is not
+   there to win: a python run leaves wasm 35.8 million times (a counter in the dispatcher, at
+   `KOINEVM_COUNT_DISPATCH`) and the dispatcher is 6.7% of it, which is 3.1 ns a dispatch, and the
+   table is built two slots for every one in use, so the *first* step of the probe answers almost
+   every time: the open-addressed walk is already a direct-mapped cache. What an interpreter pays
+   is the indirect branch itself, one per bytecode, which a native run pays too. The rest of this
+   entry is why a slot per pc would not help either: A computed goto is what an
    interpreter's bytecode dispatch compiles to, and CPython builds its target table at run time, so
    the translator cannot read it and `emit_dispatch` has no map to consult. Every bytecode is then
    an open-addressed probe: `dsp` costs 5.9 ns a step against 0.5 native, and a twin of that kernel
