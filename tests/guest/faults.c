@@ -87,6 +87,20 @@ static void store_to_nothing(void) { *(volatile unsigned long *)0 = 1; }
 static void store_to_page_table(void) { *(volatile unsigned long *)0x1000 = 1; }
 static void store_to_no_access(void) { *(volatile unsigned char *)(pair + PAGE) = 1; }
 
+/* The stack pointer is what every region's entry guard asks about, and it is the one address a
+ * program can point anywhere with one instruction. Both of these are a store the guard has to stop
+ * before the store happens: one through a stack pointer of zero, and one through a stack pointer
+ * that names a page the guest made inaccessible. */
+static void store_with_wild_sp(void) {
+    __asm__ volatile("mov x9, xzr\n\tmov sp, x9\n\tstr xzr, [sp]" ::: "x9", "memory");
+    __builtin_unreachable();
+}
+static void store_with_protected_sp(void) {
+    unsigned long at = (unsigned long)(pair + PAGE) + 2048;
+    __asm__ volatile("mov sp, %0\n\tstr xzr, [sp]" : : "r"(at) : "memory");
+    __builtin_unreachable();
+}
+
 /// The wait status of a child that runs `body`, which is a fault unless the body returns.
 static int status_of(void (*body)(void)) {
     long pid = fork_();
@@ -132,6 +146,8 @@ void run(unsigned long *sp) {
     expects_fault("a store to the null page faults", store_to_nothing);
     expects_fault("a store to the page table faults", store_to_page_table);
     expects_fault("a store to a PROT_NONE page faults", store_to_no_access);
+    expects_fault("a store through a wild stack pointer faults", store_with_wild_sp);
+    expects_fault("a store through an inaccessible stack pointer faults", store_with_protected_sp);
 
     // `mprotect` back to writable makes the page usable again, which is the other half of a
     // permission: it is the pages that say so, and they can say something else.

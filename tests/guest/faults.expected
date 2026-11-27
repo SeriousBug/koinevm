@@ -6,5 +6,7 @@ ok   a call into a page that is not executable faults
 ok   a store to the null page faults
 ok   a store to the page table faults
 ok   a store to a PROT_NONE page faults
+ok   a store through a wild stack pointer faults
+ok   a store through an inaccessible stack pointer faults
 ok   a page put back to writable takes the store again
 faults: all checks passed
