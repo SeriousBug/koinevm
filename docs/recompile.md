@@ -253,7 +253,11 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
    probe a `blr` carries, emitted at every `br` site whose region map misses. It is 3% off `dsp`
    and 2% *on* a real program, because an interpreter has one such site per bytecode handler and
    the region that holds them is already the biggest function the engine compiles: more code there
-   costs more than the dispatcher round trip it saves.
+   costs more than the dispatcher round trip it saves. And "discovery across pages" is what discovery
+   already does: `Site::insns` is the whole image, so a region absorbs a jump table's targets
+   wherever they sit, and one python region holds blocks of three pages. Raising the absorption
+   budget past the 512-block cap moves nothing, and raising the cap ends the run: TurboFan runs its
+   own zone out of memory compiling the ~400 KB function one region of that size becomes.
 3. **A call and a return without the dispatcher.** Tried and reverted: a non-tail `call_indirect`
    with the callee's `return` checked against the call site's own address, guarded by a depth
    counter so guest recursion cannot outgrow the engine's stack. It cost more than it saved, because
