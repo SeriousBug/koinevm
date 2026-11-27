@@ -64,6 +64,9 @@ pub const L_TB: u32 = L_TA + 1;
 /// keeps while it reads the page table: an address past the end has no page entry, and asking for
 /// the entry of page zero instead is what makes one test answer both questions.
 pub const L_PGN: u32 = L_TB + 1;
+/// Where the page table starts. A region loads it once: the address is above 16 GiB, so as an
+/// immediate it costs nine bytes at every access that names it.
+pub const L_PB: u32 = L_PGN + 1;
 /// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
 /// global each. wasm passes parameters by value, so a region that carried them in its signature
 /// paid about 21 ns of shuffling at every call; as globals they cost a load or a store where they
@@ -3317,7 +3320,7 @@ impl<'a> RegionEmitter<'a> {
         let mut f = Func::new(ids.ty_region);
         let mut scratch = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32, I32,
-            I32, I32,
+            I32, I32, I64,
         ];
         // Carrying the file in the function's own locals pays over a loop that repeats, and only
         // there: the move costs one instruction per register it touches, twice, and the accesses it
@@ -3403,6 +3406,8 @@ impl<'a> RegionEmitter<'a> {
         // because a frame grows down: every slot the body can name is either in the stack
         // pointer's page or in the one under it, and then no access in the body has to ask again.
         self.f.i64c(self.layout.pte_base as i64);
+        self.f.ls(L_PB);
+        self.f.lg(L_PB);
         self.f.lg(31);
         self.f.i64c(12);
         self.f.op(I64_SHR_U);
@@ -5067,7 +5072,7 @@ impl<'a> RegionEmitter<'a> {
         }
         self.f.i64c(12);
         self.f.op(I64_SHR_U);
-        self.f.i64c(self.layout.pte_base as i64);
+        self.f.lg(L_PB);
         self.f.op(I64_ADD);
         self.f.mem(I32_LOAD8_U, 0, 0);
     }
