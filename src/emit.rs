@@ -1361,6 +1361,10 @@ pub fn translate(
 
     m.exports.push(("run".into(), 0, run_id));
     m.exports.push(("tbl".into(), 1, 0));
+    m.names.push((run_id, "run".into()));
+    for (region, id) in regions.iter().zip(&region_func_ids) {
+        m.names.push((*id, format!("0x{:x}", region.blocks[0].addr)));
+    }
 
     let wasm = m.encode();
     unsupported.sort();
@@ -9979,6 +9983,7 @@ pub fn translate_page(
         let id = m.add_func(ty_region);
         *m.func_mut(id) = body;
         m.exports.push((format!("r{i}"), 0, id));
+        m.names.push((id, format!("0x{:x}", region.blocks[0].addr)));
         // The same rule the image's table is built by: a word for a region's first block, for a block
         // that is an entry point, and for a pc the page's code hands back. The rest are reached by a
         // `br` inside the page, and a `br` to one of them costs a page translation of its own, which

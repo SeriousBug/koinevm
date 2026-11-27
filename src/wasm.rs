@@ -805,6 +805,9 @@ pub struct Module {
     /// register file has to be the one set of globals the image holds, and a page imports it.
     pub global_imports: Vec<(String, String, u8, bool)>,
     pub data: Vec<(u64, Vec<u8>)>,
+    /// What each function is, for a name section: a profile of a run names the guest code it spent
+    /// its time in rather than an index into a module.
+    pub names: Vec<(u32, String)>,
 }
 
 /// The limits flags of a memory: bit 2 says its addresses are `i64`, which is memory64.
@@ -829,6 +832,7 @@ impl Module {
             globals: Vec::new(),
             global_imports: Vec::new(),
             data: Vec::new(),
+            names: Vec::new(),
         }
     }
     /// Declares a mutable global and returns its index, which is its position: a module here
@@ -1099,6 +1103,30 @@ impl Module {
             let a = out.len();
             Self::section(&mut out, 11, &s);
             done!("data", a);
+        }
+
+        if !self.names.is_empty() {
+            // The name section: the one part of a module nothing executes, and what a profiler
+            // reads to say which guest code a run spent its time in.
+            let mut names = self.names.clone();
+            names.sort_by_key(|(id, _)| *id);
+            names.dedup_by_key(|(id, _)| *id);
+            let mut sub = Vec::new();
+            uleb(&mut sub, names.len() as u64);
+            for (id, name) in &names {
+                uleb(&mut sub, *id as u64);
+                uleb(&mut sub, name.len() as u64);
+                sub.extend_from_slice(name.as_bytes());
+            }
+            let mut s = Vec::new();
+            uleb(&mut s, 4);
+            s.extend_from_slice(b"name");
+            s.push(1); // the function-names subsection
+            uleb(&mut s, sub.len() as u64);
+            s.extend_from_slice(&sub);
+            let a = out.len();
+            Self::section(&mut out, 0, &s);
+            done!("names", a);
         }
 
         if report {
