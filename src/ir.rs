@@ -303,7 +303,7 @@ impl Frame {
 
 /// How much an instruction moves `sp`, when it moves it by a constant: `None` is an instruction
 /// that does not name it, and `Some(None)` one that does and leaves a value this cannot follow.
-fn sp_step(i: &Insn) -> Option<Option<i64>> {
+pub fn sp_step(i: &Insn) -> Option<Option<i64>> {
     match *i {
         Insn::AddSubImm { rd: 31, sf: true, sub, imm, .. } => {
             Some(Some(if sub { -(imm as i64) } else { imm as i64 }))

@@ -60,6 +60,10 @@ pub const L_POLL: u32 = L_S0 + 1;
 /// the probe is at.
 pub const L_TA: u32 = L_POLL + 1;
 pub const L_TB: u32 = L_TA + 1;
+/// Whether the access being emitted is inside the address space, as the value the fused check
+/// keeps while it reads the page table: an address past the end has no page entry, and asking for
+/// the entry of page zero instead is what makes one test answer both questions.
+pub const L_PGN: u32 = L_TB + 1;
 /// The guest's register file: x0..x30, sp and nzcv as `i64`, then v0..v31 as `v128`, one mutable
 /// global each. wasm passes parameters by value, so a region that carried them in its signature
 /// paid about 21 ns of shuffling at every call; as globals they cost a load or a store where they
@@ -243,6 +247,11 @@ pub mod trap {
 /// has to see the same space whether it starts now or after a page the guest generated.
 pub const DEFAULT_MEM_PAGES: u32 = MEM_PAGES_MAX;
 pub const STACK_RESERVE: u64 = 8 * 1024 * 1024;
+/// How far above the stack pointer an access can reach. The guard at a region's entry compares the
+/// stack pointer with the space minus this, which is what lets every access through `sp` skip the
+/// comparison against the space: the largest reach one instruction has is a 32760-byte offset, and
+/// two `add`s of a page onto the stack pointer before it still leave room.
+pub const STACK_SLACK: u64 = 0x10000;
 
 /// The most pages this engine gives one memory. V8 answers a memory64 module with a limit of
 /// 262144 pages, which is 16 GiB, and a module that asks for more is refused outright rather than
@@ -294,7 +303,7 @@ pub fn plan(cfg: &Config) -> Result<Plan, String> {
         ));
     }
     let mem_size = cfg.mem_pages as u64 * 65536;
-    let stack_top = (mem_size - 0x1000) & !0xf;
+    let stack_top = (mem_size - STACK_SLACK) & !0xf;
     let stack_floor = stack_top - STACK_RESERVE;
     // One byte per 4 KiB page, contiguous, because an address picks its entry with `addr >> 12`.
     // It sits below the stack, out of the arena's reach.
@@ -3282,6 +3291,13 @@ struct RegionEmitter<'a> {
     /// through `sp` can skip the chunk test.
     /// Set while emitting an access the frame proof covers, whose page check is then not needed.
     proved: bool,
+    /// Where the stack pointer is at the instruction being emitted, relative to the entry: what the
+    /// frame proof compares an address against, and `None` where two paths into the block disagree.
+    sp_at: Option<i64>,
+    /// Set while emitting an access whose address is known to be inside the address space without
+    /// asking: a stack address is inside it by the guard's own arithmetic, and a page the image's
+    /// `adrp` names is an address this translation read out of the guest's own code.
+    range_ok: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3297,7 +3313,7 @@ impl<'a> RegionEmitter<'a> {
         let mut f = Func::new(ids.ty_region);
         let mut scratch = vec![
             I32, I64, I64, I64, I64, I64, I32, V128, V128, V128, V128, V128, F64, F64, F32, I32, I32,
-            I32,
+            I32, I32,
         ];
         // Carrying the file in the function's own locals pays over a loop that repeats, and only
         // there: the move costs one instruction per register it touches, twice, and the accesses it
@@ -3341,6 +3357,8 @@ impl<'a> RegionEmitter<'a> {
             frame,
             block: 0,
             proved: false,
+            sp_at: None,
+            range_ok: false,
             region_loops: loops(region),
         }
     }
@@ -3368,7 +3386,7 @@ impl<'a> RegionEmitter<'a> {
         // table covers the pages the memory has and nothing above them, so a stack pointer past
         // the last of them is a fault, not an entry into the table.
         self.f.lg(31);
-        self.f.i64c((self.layout.mem_size - 8) as i64);
+        self.f.i64c((self.layout.mem_size - STACK_SLACK) as i64);
         self.f.op(I64_GT_U);
         self.open_if();
         self.f.i32c(trap::STACK);
@@ -3501,6 +3519,7 @@ impl<'a> RegionEmitter<'a> {
         let insns = self.region.blocks[i].insns.clone();
         self.ret_pc = self.region.blocks[i].ret;
         self.block = i;
+        self.sp_at = self.frame.deltas[i];
         let mut next = self.region.blocks[i].addr;
         let n = insns.len();
         let mut k = 0;
@@ -3598,6 +3617,9 @@ impl<'a> RegionEmitter<'a> {
                 Ok(()) => {}
                 Err(e) if self.layout.allow_undefined => self.refuse_at(addr, e)?,
                 Err(e) => return Err(e),
+            }
+            if let Some(Some(step)) = crate::ir::sp_step(&insn) {
+                self.sp_at = self.sp_at.map(|d| d + step);
             }
             k += 1;
         }
@@ -3802,16 +3824,88 @@ impl<'a> RegionEmitter<'a> {
     }
 
     /// Whether the frame proof covers one access `[base_off, base_off + width)`.
-    fn frame_covers(&self, off: i64, width: u64, rn: u32, mode: LsMode) -> bool {
-        if rn != 31 || !self.frame.sealed {
+    /// Whether the frame proof covers an access of `width` bytes at `sp + off` through `rn`: the
+    /// register is the stack pointer or an address an `add` in this block built from it, and the
+    /// address is inside the two pages the region's entry guard proved.
+    fn frame_covers(&self, rn: u32, off: i64, width: u64) -> bool {
+        if !self.frame.sealed {
             return false;
         }
-        let at = match mode {
-            LsMode::Unsigned | LsMode::Unscaled | LsMode::PreIndex => off,
-            LsMode::PostIndex => 0,
-            LsMode::Register => return false,
-        };
-        self.frame.deltas[self.block].is_some_and(|d| covered(d, at, width))
+        let Some(base) = self.sp_offset(rn, 2) else { return false };
+        self.sp_at.is_some_and(|d| covered(d + base, off, width))
+    }
+
+    /// Whether the address an access takes from `rn` is inside the address space without asking:
+    /// the stack pointer, because the entry guard compares it with the space minus every reach an
+    /// access can have, or a page the image's own `adrp` names, which this translation resolved.
+    fn range_proved(&self, rn: u32, depth: u32) -> bool {
+        if rn == 31 {
+            return true;
+        }
+        self.adrp_address(rn, depth).is_some_and(|at| at < self.layout.mem_size - 8192)
+    }
+
+    /// The address a register holds when the block built it from an `adrp` and `add`s, which is
+    /// what a global, a jump table and a literal are named by.
+    fn adrp_address(&self, rn: u32, depth: u32) -> Option<u64> {
+        if depth == 0 {
+            return None;
+        }
+        let insns = &self.region.blocks[self.block].insns;
+        let mut last: Option<&Insn> = None;
+        for (pc, insn) in insns {
+            if *pc >= self.cur_pc {
+                break;
+            }
+            if writes_gpr(insn, rn) {
+                last = Some(insn);
+            }
+        }
+        match *last? {
+            Insn::Adrp { rd, imm, .. } if rd == rn => {
+                let at = ((self.cur_pc & !0xfff) as i64).wrapping_add(imm << 12) as u64;
+                Some(at)
+            }
+            Insn::Adr { rd, imm, .. } if rd == rn => {
+                Some((self.cur_pc as i64).wrapping_add(imm) as u64)
+            }
+            Insn::AddSubImm { rd, sub: false, setflags: false, sf: true, shift: 0, imm, rn: base, .. }
+                if rd == rn =>
+            {
+                Some(self.adrp_address(base, depth - 1)? + imm)
+            }
+            _ => None,
+        }
+    }
+
+    /// The offset from the stack pointer a register holds, when the block's own `add` built it:
+    /// `add x1, sp, #16` is 16, and a chain of them is followed because a compiler completes an
+    /// address in two steps as often as in one.
+    fn sp_offset(&self, rn: u32, depth: u32) -> Option<i64> {
+        if rn == 31 {
+            return Some(0);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let insns = &self.region.blocks[self.block].insns;
+        let mut last: Option<&Insn> = None;
+        for (pc, insn) in insns {
+            if *pc >= self.cur_pc {
+                break;
+            }
+            if writes_gpr(insn, rn) {
+                last = Some(insn);
+            }
+        }
+        match *last? {
+            Insn::AddSubImm { rd, sub: false, setflags: false, sf: true, shift: 0, imm, rn: base, .. }
+                if rd == rn =>
+            {
+                Some(self.sp_offset(base, depth - 1)? + imm as i64)
+            }
+            _ => None,
+        }
     }
 
     fn keep_budget(&mut self) {
@@ -4910,11 +5004,15 @@ impl<'a> RegionEmitter<'a> {
         self.f.i64c((self.layout.mem_size - size) as i64);
         self.f.op(I64_GT_U);
         self.open_if();
-        self.f.i32c(trap::RANGE);
-        self.f.lg(addr);
-        self.f.i32c(self.cur_pc as i32);
-        self.f.call(self.ids.trap);
-        self.f.op(UNREACHABLE);
+        if std::env::var_os("KOINEVM_BARETRAP").is_some() {
+            self.f.op(UNREACHABLE);
+        } else {
+            self.f.i32c(trap::RANGE);
+            self.f.lg(addr);
+            self.f.i32c(self.cur_pc as i32);
+            self.f.call(self.ids.trap);
+            self.f.op(UNREACHABLE);
+        }
         self.close_if();
     }
 
@@ -4934,7 +5032,13 @@ impl<'a> RegionEmitter<'a> {
         if self.proved {
             return;
         }
-        self.check_byte(addr, size);
+        if std::env::var_os("KOINEVM_FUSECHECK").is_some() && self.layout.bounds_check {
+            self.check_access_fused(addr, size, write);
+            return;
+        }
+        if !self.range_ok {
+            self.check_byte(addr, size);
+        }
         // The load of the first page and the load of the last byte are combined rather than
         // tested one after the other, so an access that stays inside a page costs one branch.
         self.pte_byte(addr, 0);
@@ -4948,6 +5052,50 @@ impl<'a> RegionEmitter<'a> {
         // Every bit of `need` has to be there: a page that is mapped but read-only has one of them.
         self.f.i32c(need);
         self.f.op(I32_NE);
+        self.open_if();
+        self.f.i32c(if write { trap::WRITE } else { trap::READ });
+        self.f.lg(addr);
+        self.f.i32c(self.cur_pc as i32);
+        self.f.call(self.ids.trap);
+        self.f.op(UNREACHABLE);
+        self.close_if();
+    }
+
+    /// The bound and the page's bits, answered by one branch instead of two: an address past the
+    /// end of the space has no page entry, and reading page zero's entry instead - which is the
+    /// engine's own control block and never mapped - makes the same test say both.
+    fn check_access_fused(&mut self, addr: u32, size: u64, write: bool) {
+        let need = if write { pte::STORE as i32 } else { pte::LOAD as i32 };
+        let page = |e: &mut Self, off: u64| {
+            e.f.lg(addr);
+            if off != 0 {
+                e.f.i64c(off as i64);
+                e.f.op(I64_ADD);
+            }
+            e.f.i64c(12);
+            e.f.op(I64_SHR_U);
+            e.f.i64c(0);
+            e.f.lg(L_PGN);
+            e.f.op(SELECT);
+            e.f.i64c(e.layout.pte_base as i64);
+            e.f.op(I64_ADD);
+            e.f.mem(I32_LOAD8_U, 0, 0);
+        };
+        self.f.lg(addr);
+        self.f.i64c((self.layout.mem_size - size) as i64);
+        self.f.op(I64_LE_U);
+        self.f.ls(L_PGN);
+        page(self, 0);
+        if size > 1 {
+            page(self, size - 1);
+            self.f.op(I32_AND);
+        }
+        self.f.i32c(need);
+        self.f.op(I32_AND);
+        self.f.i32c(need);
+        self.f.op(I32_NE);
+        self.f.lg(L_PGN);
+        self.f.op(I32_AND);
         self.open_if();
         self.f.i32c(if write { trap::WRITE } else { trap::READ });
         self.f.lg(addr);
@@ -6677,6 +6825,7 @@ impl<'a> RegionEmitter<'a> {
         self.cur_pc = addr;
         self.narrow = narrows_to_low_half(&insn);
         self.proved = false;
+        self.range_ok = false;
         if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
@@ -7285,6 +7434,18 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::LoadStore { size, is_load, opc, mode, offset, rn, rt, rm, option, scaled } => {
                 let mut writeback = None;
+                self.proved = match mode {
+                    // A register offset is a value nothing here follows, and a writeback moves the
+                    // stack pointer as part of the access: both keep the page check.
+                    LsMode::Unsigned | LsMode::Unscaled => {
+                        self.frame_covers(rn, offset, 1u64 << size)
+                    }
+                    _ => false,
+                };
+                self.range_ok = match mode {
+                    LsMode::Unsigned | LsMode::Unscaled | LsMode::PostIndex => self.range_proved(rn, 2),
+                    _ => false,
+                };
                 match mode {
                     LsMode::Unsigned | LsMode::Unscaled => self.addr_base_off(rn, offset),
                     LsMode::PreIndex => {
@@ -7317,11 +7478,17 @@ impl<'a> RegionEmitter<'a> {
             }
             Insn::LoadStorePair { is_load, mode, offset, rn, rt, rt2, width, signed_word } => {
                 let base_off = if mode == PairMode::PostIndex { 0 } else { offset };
-                self.proved = self.frame.sealed
-                    && rn == 31
-                    && self.frame.deltas[self.block]
-                        .is_some_and(|d| covered(d, base_off, 2 * (width as u64 / 8)));
+                let span = 2 * (width as u64 / 8);
+                self.proved = self.frame_covers(rn, base_off, span);
+                self.range_ok = self.range_proved(rn, 2);
                 self.addr_base_off(rn, base_off);
+                // The two halves are adjacent, so the pair asks the page table once rather than
+                // twice: a pair that crosses a page boundary is answered by the same two bytes,
+                // and the halves then have nothing left to ask.
+                if !self.proved {
+                    self.check_access(L_T1, span, !is_load);
+                    self.proved = true;
+                }
                 let elem = (width / 8) as i64;
                 self.emit_load_or_store_pair(is_load, width, signed_word, L_T1, rt);
                 self.f.lg(L_T1);
