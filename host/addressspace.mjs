@@ -311,15 +311,9 @@ export class AddressSpace {
     }
   }
 
-  /// Whether every byte of `[lo, hi)` is unmapped. A span never crosses from one memory into the
-  /// next, so a range that does is a question about each memory's part of it.
+  /// Whether every byte of `[lo, hi)` is unmapped.
   isFree(lo, hi) {
-    for (let at = lo; at < hi; ) {
-      const end = Math.min(hi, (Math.floor(at / CHUNK) + 1) * CHUNK);
-      if (!this.free.some((s) => s.lo <= at && end <= s.hi)) return false;
-      at = end;
-    }
-    return true;
+    return this.free.some((s) => s.lo <= lo && hi <= s.hi);
   }
 
   /// Takes `[at, at + len)` out of the free list.
@@ -333,16 +327,10 @@ export class AddressSpace {
     if (addr !== 0 && fixed) {
       // MAP_FIXED puts the mapping where it says even when something else is already there, which
       // is how a loader maps each segment over the reservation it just made for the whole library.
-      // The arena is the first chunk below the page table, and every chunk above it.
-      const insideFirst = addr >= this.arenaLo && addr + len <= this.arenaHi;
-      const aboveFirst = addr >= CHUNK && addr + len <= this.size;
-      if (!insideFirst && !aboveFirst) return -ENOMEM;
+      // The arena is everything between the heap and the page table.
+      if (addr < this.arenaLo || addr + len > this.arenaHi) return -ENOMEM;
       return this.take(addr, len);
     }
-    // More than one memory can hold in one piece: only the chunks above the first have the room,
-    // because the first ends in the page table and the stack, and a range is only free where every
-    // chunk it crosses has its part of it free.
-    if (len > CHUNK) return this.reserveSpanning(len, addr);
     let best = -1;
     for (let i = 0; i < this.free.length; i++) {
       const s = this.free[i];
@@ -362,24 +350,6 @@ export class AddressSpace {
     if (span.hi > at + len) rest.push({ lo: at + len, hi: span.hi });
     this.free.splice(best, 1, ...rest);
     return at;
-  }
-
-  /// A range larger than one memory: the lowest address the whole of it is free at, or the hint
-  /// when the whole of it is free there. Nothing can cross out of the first chunk, so a range that
-  /// big starts at the second one or above.
-  reserveSpanning(len, hint) {
-    if (hint !== 0 && hint >= CHUNK && hint + len <= this.size && this.isFree(hint, hint + len)) {
-      return this.take(hint, len);
-    }
-    let best = -1;
-    for (const span of this.free) {
-      if (span.lo < CHUNK) continue;
-      if (best >= 0 && span.lo >= best) continue;
-      if (span.lo + len > this.size) continue;
-      if (this.isFree(span.lo, span.lo + len)) best = span.lo;
-    }
-    if (best < 0) return -ENOMEM;
-    return this.take(best, len);
   }
 
   /// mmap(2) with eager contents: a file-backed mapping reads its range in now rather than on fault.
