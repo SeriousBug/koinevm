@@ -3708,6 +3708,9 @@ struct RegionEmitter<'a> {
     /// The stack frames this region proved at entry, and which block is being emitted.
     frame: crate::ir::Frame,
     block: usize,
+    /// Whether the region holds a branch back to itself, which is when its poll budget can be
+    /// spent and has to be handed back at an exit.
+    region_loops: bool,
     /// Whether the region's entry proved the stack sits in the first memory, so every access
     /// through `sp` can skip the chunk test.
     stack_in_first_memory: bool,
@@ -3777,6 +3780,7 @@ impl<'a> RegionEmitter<'a> {
             proved: false,
             near: false,
             stack_in_first_memory: false,
+            region_loops: loops(region),
         }
     }
 
@@ -4297,6 +4301,11 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn keep_budget(&mut self) {
+        // A region with no backward branch never spends its budget, so what it would hand back is
+        // the value it was given: two operations at every exit of every leaf region, for nothing.
+        if !self.region_loops {
+            return;
+        }
         self.f.lg(L_POLL);
         self.f.gs(self.ids.poll_counter);
     }
