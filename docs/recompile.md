@@ -226,6 +226,9 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
    it saves. Landed: the run hoist under "what an access costs", which asked the table once per
    group of accesses instead. Also tried and rejected, all measured by alternating whole runs, since
    this machine moves a number by 10% on its own:
+   the dispatch cache read out of the dispatcher, on the theory that a computed goto thrashes one
+   entry (dsp 143.4 against 145.1, call 86.5 against 87.3, but a real program 1675 against 1655:
+   returns are what a one-entry cache is for);
    the table's base as the `memarg` offset of the load, so no add names it (1824 against 1733: an
    `i64` offset above 4 GiB stops folding into the addressing mode and becomes a constant to
    materialise); the address kept on the wasm stack instead of a local per access (1669 against
@@ -240,7 +243,11 @@ asks for, and it is not here: a wasm32 path would be a second emitter for every 
    with the branch taken out costs 3.4, so one computed goto is 2 ns of it. The map already exists
    as a per-region structure in guest memory, and the host already knows a pc is a `br` target when
    it is asked to translate for it: the fix is to allocate an empty map per region that has a `br`
-   and let the host fill it, so the site's existing lookup answers the second time.
+   and let the host fill it, so the site's existing lookup answers the second time. Tried: the same
+   probe a `blr` carries, emitted at every `br` site whose region map misses. It is 3% off `dsp`
+   and 2% *on* a real program, because an interpreter has one such site per bytecode handler and
+   the region that holds them is already the biggest function the engine compiles: more code there
+   costs more than the dispatcher round trip it saves.
 3. **A call and a return without the dispatcher.** Tried and reverted: a non-tail `call_indirect`
    with the callee's `return` checked against the call site's own address, guarded by a depth
    counter so guest recursion cannot outgrow the engine's stack. It cost more than it saved, because
