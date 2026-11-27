@@ -1564,6 +1564,23 @@ fn covered(frame: &crate::ir::Frame, delta: i64, off: i64, width: u64) -> bool {
     lo - frame.highest >= -frame.below && hi - frame.lowest <= frame.above
 }
 
+/// How many of a region's accesses the frame proof covers, which is what decides whether the
+/// entry guard reads the page below the stack pointer as well as the one it is in.
+fn frame_provable(region: &Region, frame: &crate::ir::Frame) -> usize {
+    let mut n = 0;
+    for (i, b) in region.blocks.iter().enumerate() {
+        let Some(d) = frame.deltas[i] else { continue };
+        for (_, insn) in &b.insns {
+            if let Some((off, width)) = frame_access(insn) {
+                if covered(frame, d, off, width) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 /// How many guest blocks one emitted function may hold. The body of a region nests one wasm block
 /// per guest block for its jump table, and the engine's bookkeeping for a function grows with the
 /// square of that: `cc1` has a region of 48 thousand blocks whose wasm function V8 refuses to
@@ -3262,8 +3279,10 @@ struct RegionEmitter<'a> {
     /// Whether the region holds a branch back to itself, which is when its poll budget can be
     /// spent and has to be handed back at an exit.
     region_loops: bool,
-    /// Whether the region's entry proved the stack sits in the first memory, so every access
-    /// through `sp` can skip the chunk test.
+    /// Whether the entry guard proved the two pages the frame proof reaches into, which is what
+    /// makes an access through the stack pointer free. It costs a second read of the page table at
+    /// every entry, so it is worth it only when enough of the body's accesses use it.
+    frame_proved: bool,
     /// Set while emitting an access the frame proof covers, whose page check is then not needed.
     proved: bool,
     /// Where the stack pointer is at the instruction being emitted, relative to the entry: what the
@@ -3335,6 +3354,7 @@ impl<'a> RegionEmitter<'a> {
         f.regs = Some(RegFile { first: G_X0, registers: NR + NVEC, locals: P_ENTRY, inline });
         let facts = crate::ir::Flags::of(region);
         let frame = crate::ir::Frame::of(region);
+        let frame_proved = frame.sealed && frame_provable(region, &frame) >= FRAME_PROOF_ACCESSES;
         RegionEmitter {
             f,
             region,
@@ -3358,6 +3378,7 @@ impl<'a> RegionEmitter<'a> {
             fuse: None,
             frame,
             block: 0,
+            frame_proved,
             proved: false,
             sp_at: None,
             range_ok: false,
@@ -3408,7 +3429,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.i64c(12);
         self.f.op(I64_SHR_U);
         self.f.op(I64_ADD);
-        if self.frame_proof() {
+        if self.frame_proved {
             // The frame the proof covers is the stack pointer's own page and the one below it, and
             // the one above it where the body names a slot there.
             self.f.lt(L_T4);
@@ -3813,31 +3834,11 @@ impl<'a> RegionEmitter<'a> {
     /// the host for as long as it kept working.
     /// Whether this region can prove its own frame: sealed, and with at least one access that the
     /// two pages the entry guard then proves actually cover.
-    fn frame_proof(&self) -> bool {
-        self.frame.sealed && self.frame_provable() >= FRAME_PROOF_ACCESSES
-    }
-
-    /// How many accesses of the body the frame proof would cover.
-    fn frame_provable(&self) -> usize {
-        let mut n = 0;
-        for (i, b) in self.region.blocks.iter().enumerate() {
-            let Some(d) = self.frame.deltas[i] else { continue };
-            for (_, insn) in &b.insns {
-                if let Some((off, width)) = frame_access(insn) {
-                    if covered(&self.frame, d, off, width) {
-                        n += 1;
-                    }
-                }
-            }
-        }
-        n
-    }
-
     /// Whether the frame proof covers an access of `width` bytes at `sp + off` through `rn`: the
     /// register is the stack pointer or an address an `add` in this block built from it, and the
     /// address is inside the two pages the region's entry guard proved.
     fn frame_covers(&self, rn: u32, off: i64, width: u64) -> bool {
-        if !self.frame.sealed {
+        if !self.frame_proved {
             return false;
         }
         let Some(base) = self.sp_offset(rn, 2) else { return false };
@@ -3861,23 +3862,25 @@ impl<'a> RegionEmitter<'a> {
             return None;
         }
         let insns = &self.region.blocks[self.block].insns;
-        let mut last: Option<&Insn> = None;
+        let mut last: Option<(u64, &Insn)> = None;
         for (pc, insn) in insns {
             if *pc >= self.cur_pc {
                 break;
             }
             if writes_gpr(insn, rn) {
-                last = Some(insn);
+                last = Some((*pc, insn));
             }
         }
-        match *last? {
+        // The page an `adrp` names is the page the `adrp` itself is in, which is not the page the
+        // access that reads it is in: a region holds blocks of more than one page, and a block
+        // that completes an address in two steps crosses from one page to the next.
+        let (at, insn) = last?;
+        match *insn {
             Insn::Adrp { rd, imm, .. } if rd == rn => {
-                let at = ((self.cur_pc & !0xfff) as i64).wrapping_add(imm << 12) as u64;
-                Some(at)
+                let base = ((at & !0xfff) as i64).wrapping_add(imm << 12) as u64;
+                Some(base)
             }
-            Insn::Adr { rd, imm, .. } if rd == rn => {
-                Some((self.cur_pc as i64).wrapping_add(imm) as u64)
-            }
+            Insn::Adr { rd, imm, .. } if rd == rn => Some((at as i64).wrapping_add(imm) as u64),
             Insn::AddSubImm { rd, sub: false, setflags: false, sf: true, shift: 0, imm, rn: base, .. }
                 if rd == rn =>
             {
@@ -6853,11 +6856,11 @@ impl<'a> RegionEmitter<'a> {
         self.inline_mem(0, acc);
     }
 
-    fn emit_load(&mut self, addr: u32, size: u32, opc: u32, rt: u32) {
+    fn load_kind(size: u32, opc: u32) -> (Access, bool) {
         // opc 2 sign-extends to the full register and opc 3 to 32 bits, which zeroes the top half:
         // an `ldrsb x` whose sign stops at bit 31 puts 0x00000000ffffffff in a register where the
         // guest expects 0xffffffffffffffff, and every index built from it is wrong.
-        let (acc, wide) = match (size, opc) {
+        match (size, opc) {
             (0, 1) => (Access::Load8U, false),
             (1, 1) => (Access::Load16U, false),
             (2, 1) => (Access::Load32, false),
@@ -6868,20 +6871,27 @@ impl<'a> RegionEmitter<'a> {
             (0, 3) => (Access::Load8S32, false),
             (1, 3) => (Access::Load16S32, false),
             _ => unreachable!("load size/opc {size}/{opc}"),
-        };
+        }
+    }
+
+    fn store_kind(size: u32) -> Access {
+        match size {
+            0 => Access::Store8,
+            1 => Access::Store16,
+            2 => Access::Store32,
+            _ => Access::Store64,
+        }
+    }
+
+    fn emit_load(&mut self, addr: u32, size: u32, opc: u32, rt: u32) {
+        let (acc, wide) = Self::load_kind(size, opc);
         self.load_access(addr, acc);
         self.set(rt, wide);
     }
 
     fn emit_store(&mut self, addr: u32, size: u32, rt: u32) {
-        let acc = match size {
-            0 => Access::Store8,
-            1 => Access::Store16,
-            2 => Access::Store32,
-            _ => Access::Store64,
-        };
         // A 32-bit form writes the low half of the register it is given.
-        self.store_access(addr, acc, StoreValue::Gpr(rt, size == 3));
+        self.store_access(addr, Self::store_kind(size), StoreValue::Gpr(rt, size == 3));
     }
 
     /// An instruction the translator cannot emit. With `allow_undefined` it becomes a trap at the
