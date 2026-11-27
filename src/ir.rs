@@ -233,8 +233,19 @@ pub fn block_starts(region: &Region) -> BTreeSet<u64> {
 pub struct Frame {
     pub sealed: bool,
     pub deltas: Vec<Option<i64>>,
-    /// The window around the entry stack pointer the guard has to prove, in bytes on each side.
+    /// The window around an entry stack pointer the guard proves, in bytes on each side: one page
+    /// below and one above, which is what three page-table bytes cover whatever the stack pointer's
+    /// offset inside its own page is.
     pub window: i64,
+    /// The smallest and largest frame a block can be entered with, which is where an access has to
+    /// be proved from: the dispatcher can enter any block of a region, and each entry proves the
+    /// window around its own stack pointer.
+    pub lowest: i64,
+    pub highest: i64,
+    /// Whether every block the walk reached has one frame, which is what makes the reference the
+    /// dispatcher enters with known: a region entered at a block whose frame is unknown proves
+    /// nothing, because the window is measured from that entry's stack pointer.
+    pub provable: bool,
 }
 
 impl Frame {
@@ -297,7 +308,13 @@ impl Frame {
                 enter[i] = None;
             }
         }
-        Frame { sealed, deltas: enter, window: 0 }
+        // An entry the walk never reached has no frame this can name, and the dispatcher can enter
+        // there: nothing in the region is proved then.
+        let known: Vec<i64> = (0..n).filter(|&i| touched[i]).filter_map(|i| enter[i]).collect();
+        let complete = known.len() == (0..n).filter(|&i| touched[i]).count();
+        let lowest = known.iter().copied().min().unwrap_or(0);
+        let highest = known.iter().copied().max().unwrap_or(0);
+        Frame { sealed, deltas: enter, window: 4096, lowest, highest, provable: complete }
     }
 }
 

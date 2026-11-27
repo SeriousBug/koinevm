@@ -1581,12 +1581,16 @@ fn frame_access(i: &Insn) -> Option<(i64, u64)> {
     }
 }
 
-/// Whether the frame covers `[off, off + width)`: an access the entry guard's two pages hold is one
-/// inside the stack pointer's own page or the one below it, so it cannot be above the entry `sp`.
-fn covered(delta: i64, off: i64, width: u64) -> bool {
+/// Whether the frame covers an access at `sp + off` of `width` bytes: the address has to be inside
+/// the window the guard proves around *its own* stack pointer, and a region can be entered at any
+/// block, so the reference is the shallowest and the deepest frame the region's blocks hold.
+fn covered(frame: &crate::ir::Frame, delta: i64, off: i64, width: u64) -> bool {
+    if !frame.provable {
+        return false;
+    }
     let lo = delta + off;
     let hi = lo + width as i64;
-    lo >= -4096 && hi <= 1
+    lo - frame.highest >= -frame.window && hi - frame.lowest <= frame.window
 }
 
 /// How many guest blocks one emitted function may hold. The body of a region nests one wasm block
@@ -3298,6 +3302,7 @@ struct RegionEmitter<'a> {
     /// asking: a stack address is inside it by the guard's own arithmetic, and a page the image's
     /// `adrp` names is an address this translation read out of the guest's own code.
     range_ok: bool,
+    static_page: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3359,6 +3364,7 @@ impl<'a> RegionEmitter<'a> {
             proved: false,
             sp_at: None,
             range_ok: false,
+            static_page: false,
             region_loops: loops(region),
         }
     }
@@ -3404,21 +3410,25 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(I64_SHR_U);
         self.f.op(I64_ADD);
         if self.frame_proof() {
+            // The access window is one page each way, whatever the stack pointer's offset inside
+            // its own page is, so three page-table bytes have to say the same thing.
             self.f.lt(L_T4);
             self.f.mem(I32_LOAD8_U, 0, 0);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-            self.f.op(I32_AND);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-            self.f.op(I32_NE);
-            self.f.lg(L_T4);
-            self.f.i64c(1);
-            self.f.op(I64_SUB);
-            self.f.mem(I32_LOAD8_U, 0, 0);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-            self.f.op(I32_AND);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-            self.f.op(I32_NE);
-            self.f.op(I32_AND);
+            for step in [-1i64, 1] {
+                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+                self.f.op(I32_AND);
+                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+                self.f.op(I32_EQ);
+                self.f.lg(L_T4);
+                self.f.i64c(step);
+                self.f.op(I64_ADD);
+                self.f.mem(I32_LOAD8_U, 0, 0);
+                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+                self.f.op(I32_AND);
+                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+                self.f.op(I32_EQ);
+                self.f.op(I32_AND);
+            }
         } else {
             self.f.mem(I32_LOAD8_U, 0, 0);
             self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
@@ -3814,7 +3824,7 @@ impl<'a> RegionEmitter<'a> {
             let Some(d) = self.frame.deltas[i] else { continue };
             for (_, insn) in &b.insns {
                 if let Some((off, width)) = frame_access(insn) {
-                    if covered(d, off, width) {
+                    if covered(&self.frame, d, off, width) {
                         n += 1;
                     }
                 }
@@ -3823,7 +3833,6 @@ impl<'a> RegionEmitter<'a> {
         n
     }
 
-    /// Whether the frame proof covers one access `[base_off, base_off + width)`.
     /// Whether the frame proof covers an access of `width` bytes at `sp + off` through `rn`: the
     /// register is the stack pointer or an address an `add` in this block built from it, and the
     /// address is inside the two pages the region's entry guard proved.
@@ -3832,7 +3841,7 @@ impl<'a> RegionEmitter<'a> {
             return false;
         }
         let Some(base) = self.sp_offset(rn, 2) else { return false };
-        self.sp_at.is_some_and(|d| covered(d + base, off, width))
+        self.sp_at.is_some_and(|d| covered(&self.frame, d + base, off, width))
     }
 
     /// Whether the address an access takes from `rn` is inside the address space without asking:
@@ -5034,6 +5043,9 @@ impl<'a> RegionEmitter<'a> {
         }
         if std::env::var_os("KOINEVM_FUSECHECK").is_some() && self.layout.bounds_check {
             self.check_access_fused(addr, size, write);
+            return;
+        }
+        if std::env::var_os("KOINEVM_TRYSKIP").is_some() && self.static_page {
             return;
         }
         if !self.range_ok {
@@ -6826,6 +6838,7 @@ impl<'a> RegionEmitter<'a> {
         self.narrow = narrows_to_low_half(&insn);
         self.proved = false;
         self.range_ok = false;
+        self.static_page = false;
         if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
@@ -7446,6 +7459,7 @@ impl<'a> RegionEmitter<'a> {
                     LsMode::Unsigned | LsMode::Unscaled | LsMode::PostIndex => self.range_proved(rn, 2),
                     _ => false,
                 };
+                self.static_page = self.adrp_address(rn, 2).is_some();
                 match mode {
                     LsMode::Unsigned | LsMode::Unscaled => self.addr_base_off(rn, offset),
                     LsMode::PreIndex => {
@@ -7481,6 +7495,7 @@ impl<'a> RegionEmitter<'a> {
                 let span = 2 * (width as u64 / 8);
                 self.proved = self.frame_covers(rn, base_off, span);
                 self.range_ok = self.range_proved(rn, 2);
+                self.static_page = self.adrp_address(rn, 2).is_some();
                 self.addr_base_off(rn, base_off);
                 // The two halves are adjacent, so the pair asks the page table once rather than
                 // twice: a pair that crosses a page boundary is answered by the same two bytes,
