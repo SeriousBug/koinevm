@@ -240,17 +240,13 @@ pub struct Frame {
 impl Frame {
     pub fn of(region: &Region) -> Frame {
         let n = region.blocks.len();
+        // Where the stack pointer is not a constant the proof cannot follow, and accesses in a
+        // block whose entry frame is unknown keep their check. That is the whole condition: the
+        // guard runs on every entry, including the dispatcher's return to a block in the middle of
+        // the region, so a call or a syscall that leaves and comes back is proved again.
         let mut sealed = true;
         for b in &region.blocks {
             for (_, insn) in &b.insns {
-                // A `ret` ends the region for its caller, which is not an entry into the middle of
-                // it: the caller's continuation lives in another region. A call, a syscall and a
-                // computed jump all hand over a pc *inside* this region, and the dispatcher may
-                // come back to one of those without the entry having run.
-                sealed &= !matches!(
-                    insn,
-                    Insn::Svc | Insn::Bl { .. } | Insn::Blr { .. } | Insn::Br { .. }
-                );
                 sealed &= !matches!(sp_step(insn), Some(None));
             }
         }
