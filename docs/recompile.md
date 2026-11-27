@@ -61,13 +61,22 @@ four cells of the arena and compares against it first. A miss costs one compare 
 probe, which fills the cell. The host clears the whole cell arena when it invalidates a translation,
 because a payload names a table slot it may hand to another region.
 
-### The range check a chunk test already answered
+### The bound an address does not have to be asked about
 
-An access below the first chunk compared its 64-bit address against the memory's size, and the only
-thing that comparison can catch there is the address wrapping through the 32-bit offset it becomes.
-A machine with more than one chunk has more than 4 GiB by definition and the chunk test that chose
-this path already proved the address is below 4 GiB, so the comparison can never be true. Below one
-chunk it stays.
+An access compares its 64-bit address with the memory's size, which is what makes a wild pointer a
+fault rather than a read of whatever the wrapped address names. Two sources of address are already
+known to be inside:
+
+* the stack pointer, because the entry guard compares it with the space less the furthest an access
+  can reach above it (`STACK_SLACK`), so everything a region does to its own frame is inside the
+  space by that arithmetic;
+* a page the image's own `adrp` or `adr` names, because the address is one this translation resolved
+  out of the guest's code, and an image lives below the space's end.
+
+### A pair is one page-table question
+
+The two halves of an `ldp` or an `stp` are sixteen adjacent bytes, so the page table is asked once
+for the pair rather than once for each half.
 
 ### One page, one translation per entry
 
@@ -91,10 +100,14 @@ from the commit before this work in a worktree, so both are measured by the same
 | `dsp` a computed goto per step | 147.5 | 134.6 ms | -9% |
 | `dsp2` two computed gotos per step | 210.2 | 138.7 ms | -34% |
 
-Later in the same session, from the ablations below: the chunk test costs 27% and is now skipped
-where the address is proved, and the poll's budget write-back costs a leaf region two operations at
-every exit and is now skipped where the region cannot spend it. `blr` fell from 292 to 226 ms and
-`mem` from 239 to 181 over the whole session.
+Later in the same session: the poll's budget write-back costs a leaf region two operations at every
+exit and is now skipped where the region cannot spend it, and the one-memory address space of the
+section below deleted the chunk test. `blr` fell from 292 to about 215 ms and `mem` from 239 to 186
+over the whole session.
+
+The address type is the one regression: measured alternately against the tree before it, minutes
+apart and three runs each, `mem` goes from 178 to 186 ms, and the `loop`, `call`, `dsp` and `flags`
+kernels do not move outside the 15% this machine swings by itself.
 
 Real programs, `tools/run-rootfs.sh`, with the translation cache dropped on both sides so the
 translator is measured too. The column is the whole session, which is what a program's wall clock
@@ -105,40 +118,49 @@ pays:
 | `python3 -c pass`, session | 1.33 s | 1.18 s |
 | `git --version`, session | 246 ms | 240 ms |
 
-The shape of it: the kernels a pass can see through moved 20% to 40%, and a CPython startup moved
-9%. CPython is still 40x native, and that is neither the flags nor the memory: it is the
-dispatcher. `python3 -c pass` runs a second of guest code to print nothing, at about 20 ns a guest
-instruction where a tight loop here is 0.27 ns one. A CPython bytecode crosses the dispatcher
-several times, and every crossing is a hash probe.
+And the workload the rest of this section is measured on, `/tmp/work.py`, in the same alternating
+way, three runs of each: 2234 ms of guest time before the one-memory work, 1837 ms after it, so
+18%. `python3 -c pass` cost 407 ms of guest time then and costs about 330 now; a three-million
+iteration `while` loop went from 2135 to 1779 ms.
+
+The shape of it: the kernels a pass can see through moved 20% to 40%, and CPython moved 18% once
+the checks above landed. CPython is still about 18x native on this workload, and what is left is
+one third address checks and two thirds the guest's own translated code at two to three cycles an
+instruction where native runs it at a fraction of one.
 
 ## What an access costs
 
-Ablation, not guesswork: with the page-table check and the chunk test each removed, on the same
-workload.
+Ablation, not guesswork, on the same workload: each row removes one thing and measures what the
+guest's own CPU time becomes.
 
 | `/tmp/work.py`, guest time | |
 |---|---:|
-| as it stands | 2485 ms |
-| with every address check gone (unsound, measured only) | 1833 ms, so 26% |
-| with one wasm memory instead of 32 | 1812 ms, so 27% |
-| with the preemption poll gone (unsound, measured only) | 2056 ms, so 9% |
+| as it stands | 1800 ms |
+| with the bound gone (unsound, measured only) | 1697 ms, so 6% |
+| with the page table's byte never read (unsound, measured only) | 1200 ms, so 33% |
+| with the preemption poll gone (unsound, measured only) | 1782 ms, so 1% |
 
-So the two things an access does before it loads a byte cost about half of everything. Two of them
-are now gone or cheap:
+The page table's byte is the biggest single thing an access does, and it is one `load8` plus an
+`and` and a test: what costs is that it is there at all, on every access, in a program that is
+otherwise a pointer chase. What cut it down:
 
-* **The chunk test.** Every access asked which of the address space's 4 GiB memories it was in.
-  The stack the plan gives a process is in the first memory by construction, so a region's entry
-  proves it once and every access through `sp` skips the test. The rest of an access's base
-  registers come from pointers loaded from memory, which nothing static resolves, so they still
-  ask. One memory instead of 32 shows what is left: 1812 ms.
-* **The preemption poll** is 9%: a backward branch opens with a budget decrement and a branch, and
-  the budget is a local because a global would be a memory round trip per iteration. Cutting it
-  needs the dispatcher to check the budget, so that a loop which leaves the region at a call does
-  not also need a poll, and that trades a check per dispatch for a check per iteration.
-* **The frame proof** in `src/ir.rs` measured nothing. A region earns it only when no call, syscall
-  or computed jump leaves it, because the dispatcher can re-enter any region at a block in the
-  middle without the entry having run, and the regions a real program spends its time in are not
-  sealed. It is in the tree because it is sound and costs a region nothing that does not qualify.
+* **The chunk test is gone.** It asked which of the address space's 4 GiB memories an address was
+  in, and one memory addressed by the guest's own 64-bit address has no such question. That was 27%
+  of the run.
+* **The frame proof covers what a region does to its own frame.** The region's entry proves the
+  stack pointer's page and the one below it - the window the two table bytes the guard reads really
+  hold - and every access inside it then skips the table. It used to require a region with no call,
+  syscall or computed jump in it, which excludes every region a real program is hot in; it can be
+  granted to any region, because the guard runs on every entry the dispatcher makes, including its
+  return to a block in the middle.
+* **A permission is one bit.** The table's byte already says which of read and write a page allows,
+  and each implies the page is mapped, so the test is `b & bit` and a branch rather than an `and`, a
+  compare and a mask.
+* **The preemption poll** is 1% of this workload: a backward branch opens with a budget decrement
+  and a branch, and the budget is a local because a global would be a memory round trip per
+  iteration. Cutting it needs the dispatcher to check the budget, so that a loop which leaves the
+  region at a call does not also need a poll, and that trades a check per dispatch for a check per
+  iteration.
 
 ## Where a real program's time goes
 
@@ -150,57 +172,66 @@ through a class with methods, throws and catches, sorts, formats, serialises wit
 
 | `/tmp/work.py` | native | guest |
 |---|---:|---:|
-| CPU in the program | 102 ms | 2200 ms, 21x |
-| session wall clock | 119 ms | 3000 ms |
-| of which translating 630 pages | - | 700 ms, 23% |
+| CPU in the program | 102 ms | 1870 ms, 18x |
+| session wall clock | 119 ms | 2600 ms |
+| of which translating 630 pages | - | 730 ms, 28% |
 
-That is the shape of what is left: the guest's own code is 24x native and it is three quarters of
-the wall clock, so the emitter is still the first target; but a program that reaches much of its
-own code pays a fifth of its wall clock for code that did not exist when it started, and a native
-run never pays that at all.
+That is the shape of what is left: the guest's own code is 18x native and it is two thirds of the
+wall clock, so the emitter is still the first target; but a program that reaches much of its own
+code pays a quarter of its wall clock for code that did not exist when it started, and a native run
+never pays that at all.
 
-## The address space is the biggest single cost left
+## One memory, addressed by the guest's own address
 
-One wasm memory of 4 GiB keeps every address in one place and every access free of the chunk test;
-32 of them cost a quarter of the run. `memory64` is a single memory of any size, and it also deletes
-the 32-bit wrap on every access and the per-chunk helper functions: the guest's 64-bit address is
-simply the linear-memory offset, which is what `docs/prior-art.md` calls gex's best decision.
+The address space used to be a sequence of 4 GiB wasm32 memories, because that is the most one
+wasm32 memory holds: every access asked which one it was in, and the ones above the first went
+through a helper, wrapped their 32-bit offset, and copied a straddling access through scratch. That
+chunk test was 27% of a real workload and 22% of the `mem` kernel.
 
-This Node answers `new WebAssembly.Memory({ initial: 1, index: "i64" })` with a 64 GiB buffer, so
-the engine to develop against has it. What it costs is that every access, every helper and every
-page module changes its address type, and Safari still does not ship it, so it belongs behind the
-one switch `docs/prior-art.md` already asks for.
+It is one memory now, declared `memory64`, and the guest's 64-bit address is its linear-memory
+offset. The emitter's chunk machinery went with it: no test, no wrap, no helper per access shape,
+no straddle copy. The space is 16 GiB, which is what this engine's memory64 may be - V8 answers a
+module that asks for 262144 pages with the memory and one that asks for 128 GiB with a refusal - so
+the layout puts the page table and the stack at the top of the 16 GiB it has.
+
+What it costs: a 4 GiB wasm32 memory uses the engine's guard region and needs no bounds check of
+its own, and an `i64`-addressed memory is 2% to 4% slower per access in a microbenchmark. The `mem`
+kernel gives up about 5% for it. A real program gains 18%, and that is the checks above rather than
+the address type.
+
+Safari does not ship memory64, so this tree runs on Node. That is the one switch `docs/prior-art.md`
+asks for, and it is not here: a wasm32 path would be a second emitter for every access.
 
 ## What is next, in the order the numbers put it
 
-1. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
+1. **The page table's byte, hoisted.** It is 33% of the run and every access pays it. Two ways in:
+   hoist it out of a loop whose base register and offsets are known to stay inside one page, which
+   is a value-range question over the loop's induction variables; or keep the last page the region
+   asked about in a local, which is sound because the table cannot change while a region runs (its
+   only way out is a tail call). Tried and rejected: one branchless test for the bound and the
+   permission together, which is 2218 ms against 1992 - the arithmetic costs more than the branch
+   it saves.
+2. **A dispatch slot for the pc a `br` names, without the probe.** A computed goto is what an
    interpreter's bytecode dispatch compiles to, and CPython builds its target table at run time, so
    the translator cannot read it and `emit_dispatch` has no map to consult. Every bytecode is then
-   an open-addressed probe: `dsp` costs 5.4 ns a step against 0.5 native. The map already exists as
-   a per-region structure in guest memory, and the host already knows a pc is a `br` target when it
-   is asked to translate for it: the fix is to allocate an empty map per region that has a `br` and
-   let the host fill it, so the site's existing lookup answers the second time.
-2. **A call and a return without the dispatcher.** Tried and reverted: a non-tail `call_indirect`
+   an open-addressed probe: `dsp` costs 5.9 ns a step against 0.5 native, and a twin of that kernel
+   with the branch taken out costs 3.4, so one computed goto is 2 ns of it. The map already exists
+   as a per-region structure in guest memory, and the host already knows a pc is a `br` target when
+   it is asked to translate for it: the fix is to allocate an empty map per region that has a `br`
+   and let the host fill it, so the site's existing lookup answers the second time.
+3. **A call and a return without the dispatcher.** Tried and reverted: a non-tail `call_indirect`
    with the callee's `return` checked against the call site's own address, guarded by a depth
    counter so guest recursion cannot outgrow the engine's stack. It cost more than it saved, because
    the guard is a global read, an increment, a compare and a branch on both sides of the call, and a
    tail call does not keep a frame the engine has to build. `blr` went from 252.6 to 276.8 ms. What
    would work is the same trick without the guard: keeping the frame only for a callee whose region
    holds no call, where the depth is one by construction.
-3. **Translation, page by page.** 630 translations for one script, 0.61 ms of translator and 0.31 ms
-   of install each, every one of them synchronous inside the session loop. Three ways in, in
-   increasing order of work: batch the misses (one pipe round trip per group of pages), move the
-   translator into the host's process so a miss is a function call, and cache translations on disk
-   so a second run of the same program translates nothing.
-4. **A stack slot the entry guard already proved.** The region entry checks the page holding the
-   stack pointer. Everything a function does through `sp` inside that page is then checked again per
-   access, and it is the majority of the accesses in prologue-and-locals code. `ir::StackProof` is
-   the shape of the answer: prove the frame's page once at entry, and prove a paragraph of code that
-   cannot unmap it.
-5. **A page-level check hoisted out of a loop.** `mem` is 8x native and every access pays the page
-   table. A loop whose base register and offsets are known to stay inside one page needs the check
-   once, not per iteration, and that is a value-range question over the loop's induction variables.
-6. **Keep a value on the wasm stack instead of a local.** `and x11, x9, #3` followed by
+4. **Translation, page by page.** 630 translations for one script, every one of them synchronous
+   inside the session loop and about 1.2 ms each. Three ways in, in increasing order of work: batch
+   the misses (one pipe round trip per group of pages), move the translator into the host's process
+   so a miss is a function call, and cache translations on disk so a second run of the same program
+   translates nothing.
+5. **Keep a value on the wasm stack instead of a local.** `and x11, x9, #3` followed by
    `add x8, x8, x11` moves the intermediate through a local that nothing else reads. Fusing the two
    is a peephole over consecutive instructions.
 

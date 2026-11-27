@@ -50,7 +50,9 @@ so a library the loader maps while it runs executes without being known in advan
   the address and not out of the mapping: the allocator hands out a range only where every chunk it
   crosses has that part of it free, and the only thing that a boundary breaks is an access that
   straddles it, which copies its bytes through the engine's scratch a byte at a time. The
-  default is four chunks.
+  default was four chunks. **This is history: the address space is one `memory64` memory of 16 GiB
+  now, with none of this in it (`docs/recompile.md`), and the numbers below that vary with the chunk
+  count are of the design as it was.**
 - Translation on demand: `koinevm page` reads `page <elf> <base> <address>` requests and answers with a
   module that imports the host's memory and exports the regions it found, plus the block starts of
   each. The host puts those functions in the running image's table, patches the dispatch table with

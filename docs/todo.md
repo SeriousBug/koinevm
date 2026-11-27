@@ -2,13 +2,18 @@
 
 Working notes, newest first. Each entry says what, why, and what would show it worked.
 
-## The dispatcher is what a real program pays for
+## The page table's byte is what a real program pays for
 
-**State.** The flag word, the range check a chunk test already answered, the second entry into a
-page and the indirect call site are done; `docs/recompile.md` has what each one moved. An integer
-kernel is 21% to 40% faster and a CPython startup is 9% faster and 11% shorter on the wall, which is
-the shape of the remaining problem: the kernels moved because a pass could see through them, and
-CPython did not because what it spends its second of startup on is transfers.
+**State.** The flag word, the chunk test (gone with the one-memory address space), the frame proof,
+the bound an address is proved not to need, and the indirect call site are done;
+`docs/recompile.md` has what each one moved. `/tmp/work.py` went from 2234 ms of guest time to
+1837, and what is left is a third address checks and two thirds the guest's own code.
+
+**What is left, measured.** The page table's byte is 33% of that workload and the bound is 6%. The
+byte is one `load8` and a test per access; hoisting it out of a loop, or keeping the last page a
+region asked about in a local, is the next thing to try. Beyond that the guest's own code runs at
+two to three cycles an instruction, which is a question of the emitter's code quality rather than
+of any one check.
 
 **What.** A `bl` to a known target is a direct wasm `call`, and the callee's `ret` is the `return`
 that follows it. The caller compares the pc it got back against its own return address and continues
@@ -127,8 +132,7 @@ be linked falls back to the return-pc path, so nothing depends on it for correct
   invalidated range but which overlaps it keeps its module. Fixing the key fixes this too.
 - **Nothing survives a run.** Page modules are in memory only, so every launch re-translates. The
   studied runtime does not regenerate its batches across a guest process exiting.
-- **The default address space costs every process.** 128 GiB is 32 wasm memories at about 1.7 ms
-  each to instantiate: a 49-instruction static guest costs 62 ms at 4 GiB and 110 ms at 128 GiB.
-  Consider a smaller default with `--mem-limit` for the programs that need the headroom.
+- **The address space is one memory now.** 16 GiB, `memory64`, no per-memory instantiation cost and
+  no chunk test. What it costs is that Safari does not ship memory64, so the tree runs on Node only.
 - **Batch the misses.** One page per translator round-trip, over a pipe, at 0.7-2.0 ms per request,
   synchronously inside the session loop.

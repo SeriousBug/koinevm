@@ -35,19 +35,20 @@ The module an image needs at startup fell from 22.5 MB to a bootstrap for git an
 A hundred `/bin/true` runs from a guest shell, which is a fork and an exec each, measured on the
 same machine and the same host:
 
-| | 4 GiB of address space | 128 GiB, the default |
+| | 4 GiB of address space | 128 GiB |
 |---|---:|---:|
 | whole image | 3.57 s | 32.3 s |
 | page by page | 3.67 s | 44.9 s |
 
-Two things come out of that. Page-by-page translation costs nothing per exec at 4 GiB, and about
-130 ms per exec at 128 GiB, where more pages are translated per process. But the address space is
-the bigger item by far, and it is not new: 290 ms of every exec is the 32 memories the default
-declares, which the whole-image path paid too.
+Two things came out of that, and both are gone. Page-by-page translation used to cost about 130 ms
+per exec at 128 GiB, because more pages are translated per process, and the address space itself was
+the bigger item: 290 ms of every exec was the 32 memories it was carved into. The address space is
+one `memory64` memory of 16 GiB now (`docs/recompile.md`), so there is nothing left to instantiate
+per memory and the space is the engine's whole reservation.
 
 The bootstrap carries one byte of page table per 4 KiB guest page, so its cost follows the address
 space and nothing else: 1.7 ms at 4 GiB, 4.0 ms at 16, and 19-24 ms at 128, for a 49-instruction
-program either way.
+program either way. The default is 16 GiB.
 
 ## What the numbers say
 

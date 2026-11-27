@@ -245,6 +245,10 @@ Generated wasm vs native:
   but Safari is TP-only, and CheerpX's own data point is that allocatable memory (~4GB best case) is
   the binding constraint, not address width. Keep the address model behind one switch, and use
   "guest VA == linear offset" (gex) as the fast path when we control the loader.
+
+  This tree took the other side of that: it is memory64 only, one memory of 16 GiB, because the
+  chunk test a wasm32 sequence of 4 GiB memories needs was 27% of a real workload
+  (`docs/recompile.md`). The switch is not in the tree, and the price is Safari.
 - **Structurise with the LLVM stackifier or Ramsey's algorithm; always keep a dispatch-loop
   fallback.** Relooper heuristics fail on exactly the shapes emulators produce. Undiscovered code
   should land on a stub that translates on demand (gex: "discovery is never load-bearing"), never on

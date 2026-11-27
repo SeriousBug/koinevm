@@ -16,8 +16,8 @@ The lookup is the dispatch table, an open-addressed hash table in the guest's ow
 `TABLE_BASE` (0x2000_0000), because the probe is emitted as ordinary loads.
 
 A slot is 16 bytes: `[u32 payload][u32 pad][u64 tag]`. The tag is `(pc >> 2) + 1`, so an empty slot
-reads zero, and it holds all 64 bits because a pc above the first 4 GiB chunk is not the block 4 GiB
-below it. The payload is `((region + 1) << 12) | block`: the region number indexes the wasm table of
+reads zero, and it holds all 64 bits, because two pcs a whole `pc >> 2` key apart are two blocks and
+the tag has to say which. The payload is `((region + 1) << 12) | block`: the region number indexes the wasm table of
 functions, and the block number is passed to that function, which opens with a `br_table` on it to
 reach the right block. A lookup that finds an empty slot is not an error: it means no translation
 starts at this pc, and the host translates the page the pc is on and resumes.
@@ -121,8 +121,8 @@ slot, and a key that had probed past it is then unreachable, which costs a page 
 than a wrong answer. `KOINEVM_TRACE_TABLE=1` prints each growth.
 
 The arena ends at the link-cell arena (0x3e00_0000), below `MMAP_BASE` (0x4000_0000), so 2^24 slots
-of 16 bytes is the largest table there is, and the arena is inside the first 4 GiB memory, which every
-module carries whatever else it does.
+of 16 bytes is the largest table there is, and the arena is inside the bottom 4 GiB of the one
+memory, which every module carries whatever else it does.
 
 ## What a pc without a slot costs
 
