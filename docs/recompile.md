@@ -91,6 +91,11 @@ from the commit before this work in a worktree, so both are measured by the same
 | `dsp` a computed goto per step | 147.5 | 134.6 ms | -9% |
 | `dsp2` two computed gotos per step | 210.2 | 138.7 ms | -34% |
 
+Later in the same session, from the ablations below: the chunk test costs 27% and is now skipped
+where the address is proved, and the poll's budget write-back costs a leaf region two operations at
+every exit and is now skipped where the region cannot spend it. `blr` fell from 292 to 226 ms and
+`mem` from 239 to 181 over the whole session.
+
 Real programs, `tools/run-rootfs.sh`, with the translation cache dropped on both sides so the
 translator is measured too. The column is the whole session, which is what a program's wall clock
 pays:
@@ -145,9 +150,9 @@ through a class with methods, throws and catches, sorts, formats, serialises wit
 
 | `/tmp/work.py` | native | guest |
 |---|---:|---:|
-| CPU in the program | 102 ms | 2500 ms, 24x |
-| session wall clock | 119 ms | 3224 ms |
-| of which translating 630 pages | - | 724 ms, 22% |
+| CPU in the program | 102 ms | 2200 ms, 21x |
+| session wall clock | 119 ms | 3000 ms |
+| of which translating 630 pages | - | 700 ms, 23% |
 
 That is the shape of what is left: the guest's own code is 24x native and it is three quarters of
 the wall clock, so the emitter is still the first target; but a program that reaches much of its
