@@ -116,6 +116,7 @@ workload.
 | as it stands | 2485 ms |
 | with every address check gone (unsound, measured only) | 1833 ms, so 26% |
 | with one wasm memory instead of 32 | 1812 ms, so 27% |
+| with the preemption poll gone (unsound, measured only) | 2056 ms, so 9% |
 
 So the two things an access does before it loads a byte cost about half of everything. Two of them
 are now gone or cheap:
@@ -125,6 +126,10 @@ are now gone or cheap:
   proves it once and every access through `sp` skips the test. The rest of an access's base
   registers come from pointers loaded from memory, which nothing static resolves, so they still
   ask. One memory instead of 32 shows what is left: 1812 ms.
+* **The preemption poll** is 9%: a backward branch opens with a budget decrement and a branch, and
+  the budget is a local because a global would be a memory round trip per iteration. Cutting it
+  needs the dispatcher to check the budget, so that a loop which leaves the region at a call does
+  not also need a poll, and that trades a check per dispatch for a check per iteration.
 * **The frame proof** in `src/ir.rs` measured nothing. A region earns it only when no call, syscall
   or computed jump leaves it, because the dispatcher can re-enter any region at a block in the
   middle without the entry having run, and the regions a real program spends its time in are not
