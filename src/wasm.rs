@@ -689,6 +689,17 @@ impl Func {
     pub fn mem(&mut self, o: u8, align_log2: u32, offset: u64) -> &mut Self {
         self.mem_at(0, o, align_log2, offset)
     }
+    /// A load or store whose address a module computed as an `i32`, which is how the engine's own
+    /// state is addressed: the control block, the page table and the dispatch table all sit below
+    /// the first 4 GiB, and the memory is addressed by an `i64`.
+    pub fn mem_wide(&mut self, o: u8, align_log2: u32, offset: u64) -> &mut Self {
+        self.op(op::I64_EXTEND_I32_U);
+        self.mem(o, align_log2, offset)
+    }
+    pub fn simd_mem_wide(&mut self, o: u32, align_log2: u32, offset: u64) -> &mut Self {
+        self.op(op::I64_EXTEND_I32_U);
+        self.simd_mem(o, align_log2, offset)
+    }
     /// The same in memory `memory`: the multi-memory form marks the alignment's top bit and puts
     /// the memory's index between the alignment and the offset.
     pub fn mem_at(&mut self, memory: u32, o: u8, align_log2: u32, offset: u64) -> &mut Self {
@@ -776,6 +787,10 @@ pub struct Module {
     /// One entry per defined memory, its initial size in 64 KiB pages. A module that joins a
     /// running image imports the host's memories instead and defines none.
     pub mem_defs: Vec<u32>,
+    /// Whether those memories are addressed by an `i64`, which is what makes the guest's own 64-bit
+    /// address its linear-memory offset: one memory of any size instead of one per 4 GiB, and no
+    /// arithmetic to pick between them at an access. Every access in the module then takes an i64.
+    pub mem64: bool,
     /// The host's memories, in the order the guest's address space is carved into them: a module
     /// that translates more code for an existing run takes the ones the run has, so both see the
     /// same bytes. Memory index 0 is the first, which is where the engine's own state lives.
@@ -790,6 +805,11 @@ pub struct Module {
     pub data: Vec<(u64, Vec<u8>)>,
 }
 
+/// The limits flags of a memory: bit 2 says its addresses are `i64`, which is memory64.
+fn limits_flags(mem64: bool) -> u8 {
+    if mem64 { 0x04 } else { 0x00 }
+}
+
 impl Module {
     pub fn new() -> Self {
         Module {
@@ -802,6 +822,7 @@ impl Module {
             elems: Vec::new(),
             exports: Vec::new(),
             mem_defs: Vec::new(),
+            mem64: false,
             mem_imports: Vec::new(),
             globals: Vec::new(),
             global_imports: Vec::new(),
@@ -906,14 +927,14 @@ impl Module {
                 s.push(u8::from(*mutable));
             }
             // A memory an import declares with a minimum of one page and no maximum accepts any
-            // size the host hands it, which is what a guest chunk of four gigabytes is.
+            // size the host hands it, which is what a guest address space is.
             for (module, name) in &self.mem_imports {
                 uleb(&mut s, module.len() as u64);
                 s.extend_from_slice(module.as_bytes());
                 uleb(&mut s, name.len() as u64);
                 s.extend_from_slice(name.as_bytes());
                 s.push(0x02);
-                s.push(0x00);
+                s.push(limits_flags(self.mem64));
                 uleb(&mut s, 1);
             }
             let a = out.len();
@@ -954,7 +975,7 @@ impl Module {
             let mut s = Vec::new();
             uleb(&mut s, self.mem_defs.len() as u64);
             for pages in &self.mem_defs {
-                s.push(0x00);
+                s.push(limits_flags(self.mem64));
                 uleb(&mut s, *pages as u64);
             }
             let a = out.len();
@@ -1051,10 +1072,17 @@ impl Module {
             uleb(&mut s, self.data.len() as u64);
             for (off, bytes) in &self.data {
                 uleb(&mut s, 0);
-                s.push(op::I32_CONST);
-                // i32.const is a signed LEB: an offset above 2^31 must be sign-extended, not
-                // encoded as a positive 5-byte varint
-                sleb(&mut s, *off as u32 as i32 as i64);
+                // A segment's offset carries the memory's index type, so in a module whose memory
+                // is addressed by an i64 it is an i64 expression.
+                if self.mem64 {
+                    s.push(op::I64_CONST);
+                    sleb(&mut s, *off as i64);
+                } else {
+                    s.push(op::I32_CONST);
+                    // i32.const is a signed LEB: an offset above 2^31 must be sign-extended, not
+                    // encoded as a positive 5-byte varint
+                    sleb(&mut s, *off as u32 as i32 as i64);
+                }
                 s.push(op::END);
                 uleb(&mut s, bytes.len() as u64);
                 s.extend_from_slice(bytes);

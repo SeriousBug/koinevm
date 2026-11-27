@@ -435,9 +435,7 @@ function makeImports(proc) {
     // errno the emitter can test. A clock this cannot fill, or a `timespec` the guest may not write,
     // is -EFAULT and the syscall path answers it properly.
     clock: (id, ts) => {
-      // A wasm i32 arrives signed, and a guest address in the top half of the first chunk is
-      // negative until it is not.
-      const at = ts >>> 0;
+      const at = Number(ts);
       const clk = id & 7;
       const ms = clk === 0 || clk === 5 ? Date.now() : performance.now();
       const sec = Math.floor(ms / 1000);

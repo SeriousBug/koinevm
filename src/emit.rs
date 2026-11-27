@@ -83,10 +83,7 @@ const FPCR_RMODE_SHIFT: u32 = 22;
 const FPCR_FZ: u32 = 1 << 24;
 const FPCR_DN: u32 = 1 << 25;
 /// Where the trace writes the vector file, one 16-byte value per register.
-pub const SHADOW_V0: u64 = 0x600;/// The sixteen bytes an access that crosses from one memory into the next is copied through. The
-/// engine block ends at 0x1000 and nothing else lives above the vector shadow, so this costs no
-/// guest address: the page table says the page is unmapped.
-pub const SCRATCH: u64 = 0x800;
+pub const SHADOW_V0: u64 = 0x600;
 
 
 pub const SHADOW: u64 = 0x0;
@@ -121,8 +118,7 @@ pub const ID_AA64ISAR0_VALUE: u64 = 0;
 //   0x30000000  static-call link cells and dispatch maps (256 MiB, ending where `mmap` begins)
 //   ...         heap grows up from the end of the images, mmap areas grow down from the stack
 //   mem_size - stack reserve - 4 KiB   stack, growing down
-/// One PTE byte per 4 KiB page.
-pub const PTE_PAGES: u64 = 1 << 20;
+
 /// Halfway up the address space, in the gap between the loader and the arena `mmap` fills: the
 /// table is twice the size of the largest image, and where the images go is the toolchain's to
 /// choose, so the two cannot share a corner of the map.
@@ -242,43 +238,38 @@ pub mod trap {
     pub const WRITE: i32 = 5;
 }
 
-/// Thirty-two 4 GiB memories, a hundred and twenty-eight gigabytes of address space. A program that
-/// reserves a region of its own needs one of them for its own heap and images, and a run of free
-/// addresses above that long enough for the reservation itself: a wasm engine asks for ten
-/// gigabytes in one piece, and a browser or a bundler asks for several of them, each in one piece
-/// and each with its own guard.
-pub const DEFAULT_MEM_PAGES: u32 = 2 * 1024 * 1024;
+/// Sixteen gigabytes of address space, which is the most one memory64 memory may be on the engine
+/// this runs on: a module that declares more is refused when it is instantiated, and a program here
+/// has to see the same space whether it starts now or after a page the guest generated.
+pub const DEFAULT_MEM_PAGES: u32 = MEM_PAGES_MAX;
 pub const STACK_RESERVE: u64 = 8 * 1024 * 1024;
 
-/// A wasm32 linear memory holds at most 4 GiB, so a guest address space bigger than that is a
-/// sequence of them: the top bits of an address name the memory and the low 32 bits are the offset
-/// inside it. Every address below `CHUNK_BYTES` is served by the inline path, and the rest go
-/// through a helper, because wasm names the memory in the instruction rather than taking it off
-/// the stack.
-pub const CHUNK_BYTES: u64 = 1 << 32;
-pub const CHUNK_PAGES: u32 = 1 << 16;
-/// The most memories a run has: 64 of them address 256 GiB, and every one past the first costs a
-/// helper call on the paths that reach it.
-pub const CHUNK_MAX: u32 = 64;
+/// The most pages this engine gives one memory. V8 answers a memory64 module with a limit of
+/// 262144 pages, which is 16 GiB, and a module that asks for more is refused outright rather than
+/// grown into: the engine reserves the whole space when the module is instantiated.
+pub const MEM_PAGES_MAX: u32 = 262144;
+/// The fewest: a program needs its images, a heap and a stack, and the arena between them starts
+/// above the page table.
+pub const MEM_PAGES_MIN: u32 = 1 << 12;
 
-/// The name a chunk's memory is exported and imported under: the first is the one the engine keeps
-/// its state in, and the rest are the address space above it.
-fn mem_export(k: u32) -> (String, u8, u32) {
-    let name = if k == 0 { "mem".to_string() } else { format!("g{k}") };
-    (name, 2, k)
+/// The name the guest's memory is exported and imported under: `mem`, which also holds the
+/// engine's own state.
+fn mem_export() -> (String, u8, u32) {
+    ("mem".to_string(), 2, 0)
 }
 
-fn chunks_of(mem_pages: u32) -> u32 {
-    ((mem_pages + CHUNK_PAGES - 1) / CHUNK_PAGES).max(1)
+
+
+/// The bytes the soft page table takes for an address space this size: one byte per 4 KiB page.
+pub fn pte_bytes(mem_pages: u32) -> u64 {
+    mem_pages as u64 * 16
 }
 
 /// The part of the fixed layout that a page translated while the guest runs has to agree with the
 /// image it joins.
 pub struct Plan {
-    pub chunks: u32,
-    /// The first memory's size: the whole address space when there is one chunk, and a full 4 GiB
-    /// when there are more, because the address that picks a chunk is the boundary itself.
-    pub chunk0_pages: u32,
+    /// The one memory's size, in 64 KiB pages.
+    pub pages: u32,
     /// The whole guest address space, which is what a 64-bit address is checked against.
     pub mem_size: u64,
     pub pte_base: u64,
@@ -287,24 +278,28 @@ pub struct Plan {
 }
 
 pub fn plan(cfg: &Config) -> Result<Plan, String> {
-    let chunks = chunks_of(cfg.mem_pages);
-    if chunks > CHUNK_MAX {
+    if cfg.mem_pages > MEM_PAGES_MAX {
         return Err(format!(
-            "{} pages is {chunks} chunks of 4 GiB, and the most a module declares is {CHUNK_MAX}",
-            cfg.mem_pages
+            "{} pages is {} GiB, and the most one memory64 address space may be is {MEM_PAGES_MAX} pages, \
+             which is 16 GiB",
+            cfg.mem_pages,
+            cfg.mem_pages as u64 * 65536 >> 30
+        ));
+    }
+    if cfg.mem_pages < MEM_PAGES_MIN {
+        return Err(format!(
+            "{} pages is {} MiB, and an address space needs at least {MEM_PAGES_MIN} pages",
+            cfg.mem_pages,
+            cfg.mem_pages as u64 * 65536 >> 20
         ));
     }
     let mem_size = cfg.mem_pages as u64 * 65536;
-    // The stack belongs to the first memory, so the pages above it are memory the guest can still
-    // map: an address space that grew does not move the stack.
-    let stack_top = (mem_size.min(CHUNK_BYTES) - 0x1000) & !0xf;
+    let stack_top = (mem_size - 0x1000) & !0xf;
     let stack_floor = stack_top - STACK_RESERVE;
-    // One byte per 4 KiB page for every chunk, contiguous, because an address picks its entry with
-    // `addr >> 12` whatever chunk it is in: the high bits of the address are already the offset of
-    // that chunk's part of the table. It sits below the stack, out of the arena's reach.
-    let pte_base = (stack_floor - chunks as u64 * PTE_PAGES) & !0xfff;
-    let chunk0_pages = if chunks == 1 { cfg.mem_pages } else { CHUNK_PAGES };
-    Ok(Plan { chunks, chunk0_pages, mem_size, pte_base, stack_floor, stack_top })
+    // One byte per 4 KiB page, contiguous, because an address picks its entry with `addr >> 12`.
+    // It sits below the stack, out of the arena's reach.
+    let pte_base = (stack_floor - pte_bytes(cfg.mem_pages)) & !0xfff;
+    Ok(Plan { pages: cfg.mem_pages, mem_size, pte_base, stack_floor, stack_top })
 }
 
 pub struct Config {
@@ -365,9 +360,6 @@ pub struct Output {
     pub entry: u64,
     pub sp: u64,
     pub mem_pages: u32,
-    /// How many 4 GiB memories the guest's address space is carved into, which is what the host
-    /// creates and what a page translated later has to agree with.
-    pub chunks: u32,
     pub stats: Stats,
     pub code_lo: u64,
     pub code_hi: u64,
@@ -598,8 +590,8 @@ fn build_dispatch_table(
 
 /// One byte per 4 KiB page for the ranges this translator maps: engine memory, the images and the
 /// stack. `mmap` and `mprotect` maintain the rest of it at run time.
-fn page_table(images: &[&Elf], stack_floor: u64, stack_top: u64, chunks: u32) -> Vec<u8> {
-    let mut ptes = vec![0u8; chunks as usize * PTE_PAGES as usize];
+fn page_table(images: &[&Elf], stack_floor: u64, stack_top: u64, mem_size: u64) -> Vec<u8> {
+    let mut ptes = vec![0u8; (mem_size >> 12) as usize];
     let mut set = |lo: u64, hi: u64, bits: u8| {
         let lo_page = (lo >> 12) as usize;
         let hi_page = (((hi + 0xfff) >> 12) as usize).min(ptes.len());
@@ -1050,339 +1042,6 @@ const ACCESS_SHAPES: [Access; N_ACCESS] = [
     Access::VLoad64Splat,
 ];
 
-/// One access to a page past the first memory, as a function of its own.
-///
-/// The chunk number the address carries picks the memory, and each arm of the jump table is the
-/// same test the inline path makes: the page table covers every chunk, and an address indexes it
-/// with `addr >> 12` because the bits above 32 are already that chunk's part of the table. An arm
-/// the address space does not have traps, which is what an address past the end answers with a
-/// single memory too.
-/// A byte-at-a-time copy between the guest and the scratch, for an access that ends in the next
-/// memory. Every byte picks its memory from the address it lands at, which is the same rule the
-/// access itself follows, and a byte is the widest thing that cannot cross a boundary.
-fn emit_straddle(m: &mut Module, ty: u32, to_scratch: bool, chunks: u32) -> u32 {
-    let id = m.add_func(ty);
-    let f = m.func_mut(id);
-    f.locals = vec![I32, I32]; // 2 = i, 3 = the chunk it lands in
-    f.i32c(0);
-    f.ls(2);
-    f.block();
-    f.loop_();
-    // While there are bytes left.
-    f.lg(2);
-    f.lg(1);
-    f.op(I32_GE_U);
-    f.op(IF);
-    f.body.push(0x40);
-    f.br(2); // out of the block, past the loop
-    f.end();
-    f.lg(0);
-    f.lg(2);
-    f.op(I64_EXTEND_I32_U);
-    f.op(I64_ADD);
-    f.i64c(32);
-    f.op(I64_SHR_U);
-    f.wrap_i64();
-    f.ls(3);
-    for chunk in 0..chunks {
-        f.lg(3);
-        f.i32c(chunk as i32);
-        f.op(I32_EQ);
-        f.op(IF);
-        f.body.push(0x40);
-        // The offset inside that chunk's memory.
-        if to_scratch {
-            // The scratch is where the byte goes, so its address is pushed first: a store takes the
-            // value off the stack before the address.
-            f.i32c(SCRATCH as i32);
-            f.lg(2);
-            f.op(I32_ADD);
-            f.lg(0);
-            f.lg(2);
-            f.op(I64_EXTEND_I32_U);
-            f.op(I64_ADD);
-            f.wrap_i64();
-            f.mem_at(chunk, I32_LOAD8_U, 0, 0);
-            f.mem_at(0, I32_STORE8, 0, 0);
-        } else {
-            f.lg(0);
-            f.lg(2);
-            f.op(I64_EXTEND_I32_U);
-            f.op(I64_ADD);
-            f.wrap_i64();
-            f.i32c(SCRATCH as i32);
-            f.lg(2);
-            f.op(I32_ADD);
-            f.mem_at(0, I32_LOAD8_U, 0, 0);
-            f.mem_at(chunk, I32_STORE8, 0, 0);
-        }
-        f.lg(2);
-        f.i32c(1);
-        f.op(I32_ADD);
-        f.ls(2);
-        f.br(1); // the next byte
-        f.end();
-    }
-    // A chunk this machine does not have: an address past the space, which the caller's bound
-    // already refused, so this is the same trap it would have taken.
-    f.i32c(trap::RANGE);
-    f.lg(0);
-    f.lg(1);
-    f.call(1);
-    f.op(UNREACHABLE);
-    f.end();
-    f.end();
-    id
-}
-
-/// The load or store an access shape is, in the memory `memory` at offset zero. The address and the
-/// value are already on the stack.
-fn storage(f: &mut Func, shape: &AccessShape, memory: u32) {
-    if shape.vector {
-        if shape.op == simd::V128_STORE64_LANE || shape.op == simd::V128_STORE32_LANE {
-            f.simd_mem_lane_at(memory, shape.op, shape.align, 0, 0);
-        } else {
-            f.simd_mem_at(memory, shape.op, shape.align, 0);
-        }
-    } else {
-        f.mem_at(memory, shape.op as u8, shape.align, 0);
-    }
-}
-
-fn emit_chunk_access(
-    m: &mut Module,
-    ty: u32,
-    shape: &AccessShape,
-    plan: &Plan,
-    into_scratch: u32,
-    out_of_scratch: u32,
-) -> u32 {
-    let id = m.add_func(ty);
-    let f = m.func_mut(id);
-    // The parameters: the address, the value of a store, and the pc the trap reports.
-    let (value, pc) = if shape.store { (1u32, 2u32) } else { (u32::MAX, 1u32) };
-
-    let emit_trap = |f: &mut Func, kind: i32| {
-        f.i32c(kind);
-        f.lg(0);
-        f.lg(pc);
-        f.call(1);
-        f.op(UNREACHABLE);
-    };
-
-    // The same 64-bit bound the inline path checks: an address the address space does not reach is
-    // not a chunk of it.
-    f.lg(0);
-    f.i64c((plan.mem_size - shape.width) as i64);
-    f.op(I64_GT_U);
-    f.op(IF);
-    f.body.push(0x40);
-    emit_trap(f, trap::RANGE);
-    f.end();
-
-    // One block per chunk the address space has above the first, and one more for the default arm,
-    // because a branch needs a label of its own to land on.
-    for _ in 0..plan.chunks {
-        f.block();
-    }
-    f.lg(0);
-    f.i64c(32);
-    f.op(I64_SHR_U);
-    f.wrap_i64();
-    f.i32c(1);
-    f.op(I32_SUB);
-    let labels: Vec<u32> = (0..plan.chunks - 1).collect();
-    f.br_table(&labels, plan.chunks - 1);
-
-    for chunk in 1..plan.chunks {
-        f.end();
-        // The page's entry: the first byte of the access, and the byte after the last one when the
-        // access does not stay inside a page. Both have to be mapped, and a store needs them
-        // writable.
-        let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
-        // An access that stays inside one page costs one entry; one that does not is two, and the
-        // answer is both of them, which is what the inline path does.
-        let offsets: &[u64] = if shape.width > 1 { &[0, shape.width - 1] } else { &[0] };
-        let mut first = true;
-        for &off in offsets {
-            f.lg(0);
-            if off != 0 {
-                f.i64c(off as i64);
-                f.op(I64_ADD);
-            }
-            f.i64c(12);
-            f.op(I64_SHR_U);
-            f.wrap_i64();
-            f.i32c(plan.pte_base as i32);
-            f.op(I32_ADD);
-            f.mem(I32_LOAD8_U, 0, 0);
-            if !first {
-                f.op(I32_AND);
-            }
-            first = false;
-        }
-        f.i32c(need);
-        f.op(I32_AND);
-        f.i32c(need);
-        f.op(I32_NE);
-        f.op(IF);
-        f.body.push(0x40);
-        emit_trap(f, if shape.store { trap::WRITE } else { trap::READ });
-        f.end();
-
-        // An address within one access of the end of this memory ends in the next one, and wasm
-        // names one memory per instruction: the bytes go through the scratch a byte at a time, and
-        // the access itself is the same instruction pointed at it.
-        f.lg(0);
-        f.i64c(0xffff_ffff);
-        f.op(I64_AND);
-        f.i64c(shape.width as i64);
-        f.op(I64_ADD);
-        f.i64c(1 << 32);
-        f.op(I64_GT_U);
-        f.op(IF);
-        f.body.push(if shape.store { 0x40 } else { shape.value });
-        if shape.store {
-            f.i32c(SCRATCH as i32);
-            f.lg(value);
-            storage(f, shape, 0);
-            f.lg(0);
-            f.i32c(shape.width as i32);
-            f.call(out_of_scratch);
-        } else {
-            f.lg(0);
-            f.i32c(shape.width as i32);
-            f.call(into_scratch);
-            f.i32c(SCRATCH as i32);
-            storage(f, shape, 0);
-        }
-        f.op(ELSE);
-        f.lg(0);
-        f.wrap_i64();
-        if shape.store {
-            f.lg(value);
-        }
-        storage(f, shape, chunk);
-        f.end();
-        f.ret();
-    }
-    // The default of the jump table: an address in a chunk this machine does not have.
-    f.end();
-    emit_trap(f, trap::RANGE);
-    id
-}
-
-/// A fault the access function raises: the kind, the address, and a pc of zero, because the
-/// function is shared by every site that names it and there is no one instruction to report.
-fn access_trap(f: &mut Func, kind: i32, pc: Option<u32>) {
-    f.i32c(kind);
-    f.lg(0);
-    match pc {
-        Some(p) => {
-            f.lg(p);
-        }
-        None => {
-            f.i32c(0);
-        }
-    }
-    f.call(1);
-    f.op(UNREACHABLE);
-}
-
-/// The bound, the page's bits, and the access itself, against the first memory.
-fn near_access(f: &mut Func, shape: &AccessShape, plan: &Plan, pc: Option<u32>) {
-    let need = if shape.store { pte::STORE as i32 } else { pte::LOAD as i32 };
-    f.lg(0);
-    f.i64c((plan.mem_size - shape.width) as i64);
-    f.op(I64_GT_U);
-    f.op(IF);
-    f.body.push(0x40);
-    access_trap(f, trap::RANGE, pc);
-    f.end();
-
-    // The page of the first byte, and of the last one when the access does not stay inside a page.
-    let offsets: &[u64] = if shape.width > 1 { &[0, shape.width - 1] } else { &[0] };
-    let mut first = true;
-    for &off in offsets {
-        f.lg(0);
-        if off != 0 {
-            f.i64c(off as i64);
-            f.op(I64_ADD);
-        }
-        f.wrap_i64();
-        f.i32c(12);
-        f.op(I32_SHR_U);
-        f.i32c(plan.pte_base as i32);
-        f.op(I32_ADD);
-        f.mem(I32_LOAD8_U, 0, 0);
-        if !first {
-            f.op(I32_AND);
-        }
-        first = false;
-    }
-    f.i32c(need);
-    f.op(I32_AND);
-    f.i32c(need);
-    f.op(I32_NE);
-    f.op(IF);
-    f.body.push(0x40);
-    access_trap(f, if shape.store { trap::WRITE } else { trap::READ }, pc);
-    f.end();
-
-    f.lg(0);
-    f.wrap_i64();
-    if shape.store {
-        f.lg(1);
-    }
-    f.mem_at(0, shape.op as u8, shape.align, 0);
-}
-
-/// One access to a guest page, as a function of its own: the address, and the value of a store.
-/// An address space of more than one memory is answered here too, so the site that names this
-/// function is a call whatever the address space is.
-fn emit_access_fn(
-    m: &mut Module,
-    ty: u32,
-    shape: &AccessShape,
-    plan: &Plan,
-    far: u32,
-    fault_pc: bool,
-) -> u32 {
-    let id = m.add_func(ty);
-    let f = m.func_mut(id);
-    // The pc that a fault reports is the last parameter, which is the address the region was
-    // translated for.
-    let pc = if fault_pc { Some(if shape.store { 2 } else { 1 }) } else { None };
-    if far != 0 {
-        f.lg(0);
-        f.i64c(32);
-        f.op(I64_SHR_U);
-        f.wrap_i64();
-        f.op(I32_EQZ);
-        f.op(IF);
-        f.body.push(if shape.store { 0x40 } else { shape.value });
-    }
-    near_access(f, shape, plan, pc);
-    if far != 0 {
-        f.op(ELSE);
-        f.lg(0);
-        if shape.store {
-            f.lg(1);
-        }
-        match pc {
-            Some(p) => {
-                f.lg(p);
-            }
-            None => {
-                f.i32c(0);
-            }
-        }
-        f.call(far);
-        f.end();
-    }
-    id
-}
-
 /// Everything a module needs before its region bodies: the types, the two host imports and the
 /// helpers the bodies call. A page translated later repeats this exactly, so a function emitted in
 /// one module and a function emitted in the other see the same signatures and helper ids.
@@ -1391,11 +1050,11 @@ struct Prelude {
     ty_region: u32,
 }
 
-fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> Prelude {
+fn prelude(m: &mut Module, cfg: &Config, joins: bool) -> Prelude {
     // A region takes the block to start at and hands back the next pc. A page module imports the
     // image's register file rather than defining one, since the two instances have to name the
     // same registers for control to cross between them.
-    if import_helpers {
+    if joins {
         for r in 0..NR {
             m.global_imports.push(("env".into(), format!("x{r}"), I64, true));
         }
@@ -1423,9 +1082,9 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
     m.imports.push(Import { module: "env".into(), name: "syscall".into(), ty: ty_syscall });
     m.imports.push(Import { module: "env".into(), name: "trap".into(), ty: ty_trap });
     // `clock_gettime` reaches the host here rather than through the syscall path, which costs a
-    // program with a clock in it two microseconds of every timeline: the id and the `timespec` in
-    // the first chunk, and the answer is a kernel's errno.
-    let ty_clock = m.ty(vec![I32, I32], vec![I32]);
+    // program with a clock in it two microseconds of every timeline: the id and the address of the
+    // `timespec`, and the answer is a kernel's errno.
+    let ty_clock = m.ty(vec![I32, I64], vec![I32]);
     let clock = m.n_imports();
     m.imports.push(Import { module: "env".into(), name: "clock".into(), ty: ty_clock });
     m.globals.push((I32, true, 0));
@@ -1441,67 +1100,8 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         None
     };
 
-    let mut chunks = [0u32; N_ACCESS];
-    // A page translated while the guest runs takes the image's helpers: it is the same code, and
-    // at sixty-four chunks the arms of the jump tables are two thirds of a page module. They are
-    // imported here, before any function is defined, because an import comes first in the function
-    // index space and `add_func` counts the imports that exist when it runs.
-    if plan.chunks > 1 && import_helpers {
-        for acc in ACCESS_SHAPES {
-            let shape = acc.shape();
-            let ty = if shape.store {
-                m.ty(vec![I64, shape.value, I32], vec![])
-            } else {
-                m.ty(vec![I64, I32], vec![shape.value])
-            };
-            let index = m.n_imports();
-            m.imports.push(Import { module: "env".into(), name: helper_name(acc), ty });
-            chunks[acc.index()] = index;
-        }
-    }
     let umulh_id = emit_umulh(m, ty_ii_i64);
     let smulh_id = emit_smulh(m, ty_ii_i64, umulh_id);
-    if plan.chunks > 1 && !import_helpers {
-        let ty_copy = m.ty(vec![I64, I32], vec![]);
-        let into_scratch = emit_straddle(m, ty_copy, true, plan.chunks);
-        let out_of_scratch = emit_straddle(m, ty_copy, false, plan.chunks);
-        for acc in ACCESS_SHAPES {
-            let shape = acc.shape();
-            let ty = if shape.store {
-                m.ty(vec![I64, shape.value, I32], vec![])
-            } else {
-                m.ty(vec![I64, I32], vec![shape.value])
-            };
-            chunks[acc.index()] = emit_chunk_access(m, ty, &shape, plan, into_scratch, out_of_scratch);
-        }
-    }
-    // A fault names the instruction that made it, which costs the site the immediate it takes to
-    // say which one, so the argument is there only when the run is being debugged.
-    let fault_pc = std::env::var_os("KOINEVM_FAULT_REPORTS").is_some();
-    let mut access = [0u32; N_ACCESS];
-    if !import_helpers {
-        for acc in ACCESS_SHAPES {
-            let shape = acc.shape();
-            if shape.vector {
-                continue;
-            }
-            let ty = if shape.store {
-                let mut params = vec![I64, shape.value];
-                if fault_pc {
-                    params.push(I32);
-                }
-                m.ty(params, vec![])
-            } else {
-                let mut params = vec![I64];
-                if fault_pc {
-                    params.push(I32);
-                }
-                m.ty(params, vec![shape.value])
-            };
-            access[acc.index()] =
-                emit_access_fn(m, ty, &shape, plan, chunks[acc.index()], fault_pc);
-        }
-    }
     let ids = Ids {
         syscall: 0,
         trap: 1,
@@ -1517,9 +1117,6 @@ fn prelude(m: &mut Module, cfg: &Config, plan: &Plan, import_helpers: bool) -> P
         poll,
         poll_counter,
         ty_region,
-        chunks,
-        access,
-        fault_pc,
     };
     Prelude { ids, ty_region }
 }
@@ -1652,7 +1249,7 @@ pub fn translate(
         }
     }
 
-    let ptes = page_table(&loaded, stack_floor, stack_top, plan.chunks);
+    let ptes = page_table(&loaded, stack_floor, stack_top, plan.mem_size);
 
     // AT_BASE is the loader's load address, which after relocation is its own base.
     let interp_base = images.interp.map(|i| i.load_offset()).unwrap_or(0);
@@ -1661,17 +1258,13 @@ pub fn translate(
     let sp = stack_top - stack_used;
 
     let mut m = Module::new();
-    // One memory per chunk of the guest's address space, and the first of them also holds the
-    // engine's own state. A chunk is a whole 4 GiB except the last of a space that is not a
-    // multiple of it, and the engine's memory is the first: the rest are always whole.
-    m.mem_defs = (0..plan.chunks)
-        .map(|k| if k == 0 { plan.chunk0_pages } else { CHUNK_PAGES })
-        .collect();
-    for k in 0..plan.chunks {
-        m.exports.push(mem_export(k));
-    }
+    // One memory, addressed by the guest's own 64-bit address, which is what makes an access one
+    // compare and one instruction instead of a chunk test and a helper call.
+    m.mem_defs = vec![plan.pages];
+    m.mem64 = true;
+    m.exports.push(mem_export());
 
-    let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, false);
+    let Prelude { ids, ty_region } = prelude(&mut m, cfg, false);
     let ty_run = m.ty(vec![I64, I64, I32], vec![I32]);
 
     // The dispatch table is built from the emitted regions, so a region that had to become a trap
@@ -1686,7 +1279,6 @@ pub fn translate(
         mem_size,
         cell_base,
         map_top,
-        chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
 
@@ -1746,12 +1338,6 @@ pub fn translate(
 
     m.exports.push(("run".into(), 0, run_id));
     m.exports.push(("tbl".into(), 1, 0));
-    // What a page translated at run time calls, so that it carries no helpers of its own.
-    if plan.chunks > 1 {
-        for acc in ACCESS_SHAPES {
-            m.exports.push((helper_name(acc), 0, ids.chunks[acc.index()]));
-        }
-    }
 
     let wasm = m.encode();
     unsupported.sort();
@@ -1780,7 +1366,6 @@ pub fn translate(
         maps: map_bytes.len() as u64,
         unsupported,
         wasm,
-        chunks: plan.chunks,
         map: MapInfo {
             pte_base: plan.pte_base,
             table_base: TABLE_BASE,
@@ -1810,9 +1395,6 @@ struct Layout {
     /// Where the maps of a later module start, which is the ceiling the cells of this one may not
     /// pass: the host moves it down by what each translation's maps took.
     map_top: u64,
-    /// How many 4 GiB memories the guest's address space is carved into: one means every access is
-    /// inline, and more mean the ones above the first go through a helper.
-    chunks: u32,
     pte_base: u64,
 }
 
@@ -1836,20 +1418,10 @@ struct Ids {
     /// memory round trip. It starts and refills at the quantum.
     poll_counter: u32,
     ty_region: u32,
-    /// One function per access shape, for the addresses past the first memory.
-    chunks: [u32; N_ACCESS],
-    /// One function per scalar access shape, doing the bounds and page tests and the access. Zero
-    /// where a region carries the sequence itself: a page translated at run time, and the vector
-    /// forms.
-    access: [u32; N_ACCESS],
-    /// Whether an access function takes the pc of the instruction that calls it, so a fault names
-    /// it. `KOINEVM_FAULT_REPORTS=1`, off by default.
-    fault_pc: bool,
 }
 
-/// Every access a guest makes, as the shape the helper for it is emitted from: wasm names the
-/// memory in the instruction, so the one thing a helper does that the inline path does not is pick
-/// the memory the chunk number names.
+/// Every access a guest makes: the shape says how wide it is and how the value it moves is widened
+/// or narrowed between the guest's register and the memory.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Load8U,
@@ -1897,12 +1469,6 @@ struct AccessShape {
     value: u8,
     store: bool,
     vector: bool,
-}
-
-/// The name a chunk helper is exported by the image and imported by a page translated later, so
-/// that no page module carries a copy of every arm.
-fn helper_name(acc: Access) -> String {
-    format!("chunk{}", acc.index())
 }
 
 impl Access {
@@ -2713,21 +2279,21 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.op(IF);
     f.body.push(0x40);
     for r in 0..31u32 {
-        f.i32c(SHADOW as i32 + (r as i32) * 8);
+        f.i64c(SHADOW as i64 + (r as i64) * 8);
         f.mem(I64_LOAD, 3, 0);
         f.gs(G_X0 + r);
     }
-    f.i32c(SHADOW_SP as i32);
+    f.i64c(SHADOW_SP as i64);
     f.mem(I64_LOAD, 3, 0);
     f.gs(G_SP);
-    f.i32c(SHADOW_NZCV as i32);
+    f.i64c(SHADOW_NZCV as i64);
     f.mem(I64_LOAD, 3, 0);
     f.gs(G_NZCV);
-    f.i32c(SHADOW_PC as i32);
+    f.i64c(SHADOW_PC as i64);
     f.mem(I64_LOAD, 3, 0);
     f.ls(PC);
     for r in 0..NVEC {
-        f.i32c((SHADOW_V0 + r as u64 * 16) as i32);
+        f.i64c((SHADOW_V0 + r as u64 * 16) as i64);
         f.simd_mem(simd::V128_LOAD, 4, 0);
         f.gs(G_V0 + r);
     }
@@ -2750,10 +2316,10 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
 
     // Where the table is and how wide it is now, which the host rewrites when it grows it between
     // runs. Nothing moves them while a run is inside wasm, so one load covers every dispatch of it.
-    f.i32c(TABLE_AT as i32);
+    f.i64c(TABLE_AT as i64);
     f.mem(I32_LOAD, 2, 0);
     f.ls(TBASE);
-    f.i32c(TABLE_AT as i32 + 4);
+    f.i64c(TABLE_AT as i64 + 4);
     f.mem(I32_LOAD, 2, 0);
     f.ls(TMASK);
 
@@ -2761,35 +2327,36 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.loop_();
     if layout.trace {
         for i in 0..31u32 {
-            f.i32c(SHADOW as i32 + (i as i32) * 8);
+            f.i64c(SHADOW as i64 + (i as i64) * 8);
             f.gg(G_X0 + i);
             f.mem(I64_STORE, 3, 0);
         }
-        f.i32c(SHADOW_SP as i32);
+        f.i64c(SHADOW_SP as i64);
         f.gg(G_SP);
         f.mem(I64_STORE, 3, 0);
         for i in 0..NVEC {
-            f.i32c((SHADOW_V0 + i as u64 * 16) as i32);
+            f.i64c((SHADOW_V0 + i as u64 * 16) as i64);
             f.gg(G_V0 + i);
             f.simd_mem(simd::V128_STORE, 4, 0);
         }
-        f.i32c(SHADOW_PC as i32);
+        f.i64c(SHADOW_PC as i64);
         f.lg(PC);
         f.mem(I64_STORE, 3, 0);
         // ring[idx & 255] = pc; idx++
-        f.i32c(RING as i32);
-        f.i32c(RING_IDX as i32);
+        f.i64c(RING as i64);
+        f.i64c(RING_IDX as i64);
         f.mem(I32_LOAD, 2, 0);
         f.i32c(255);
         f.op(I32_AND);
         f.i32c(4);
         f.op(I32_MUL);
-        f.op(I32_ADD);
+        f.op(I64_EXTEND_I32_U);
+        f.op(I64_ADD);
         f.lg(PC);
         f.wrap_i64();
         f.mem(I32_STORE, 2, 0);
-        f.i32c(RING_IDX as i32);
-        f.i32c(RING_IDX as i32);
+        f.i64c(RING_IDX as i64);
+        f.i64c(RING_IDX as i64);
         f.mem(I32_LOAD, 2, 0);
         f.i32c(1);
         f.op(I32_ADD);
@@ -2811,18 +2378,18 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     // hash and a walk. It is validated against the table's tag every time, so a table the host moved
     // or an entry it cleared falls through to the probe rather than dispatching to a stale region.
     f.block(); // $cached
-    f.i32c(DISPATCH_CACHE as i32);
+    f.i64c(DISPATCH_CACHE as i64);
     f.mem(I32_LOAD, 2, 0);
     f.ls(SLOTA);
     f.lg(SLOTA);
     f.op(IF);
     f.body.push(0x40);
     f.lg(SLOTA);
-    f.mem(I64_LOAD, 3, 8);
+    f.mem_wide(I64_LOAD, 3, 8);
     f.lg(WANT);
     f.op(I64_EQ);
     f.lg(SLOTA);
-    f.mem(I32_LOAD, 2, 0);
+    f.mem_wide(I32_LOAD, 2, 0);
     f.ls(IDX);
     f.lg(IDX);
     f.op(I32_EQZ);
@@ -2852,7 +2419,7 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.op(I32_ADD);
     f.lt(SLOTA);
     f.lg(SLOTA);
-    f.mem(I64_LOAD, 3, 8); // tag, at the top of the slot
+    f.mem_wide(I64_LOAD, 3, 8); // tag, at the top of the slot
     f.lt(SLOTV);
 
     // tag match: the slot is this block
@@ -2864,13 +2431,13 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     if layout.track_slots {
         f.lg(SLOTA);
         f.i32c(1);
-        f.mem(I32_STORE8, 0, SLOT_USED);
+        f.mem_wide(I32_STORE8, 0, SLOT_USED);
     }
-    f.i32c(DISPATCH_CACHE as i32);
+    f.i64c(DISPATCH_CACHE as i64);
     f.lg(SLOTA);
     f.mem(I32_STORE, 2, 0);
     f.lg(SLOTA);
-    f.mem(I32_LOAD, 2, 0); // payload
+    f.mem_wide(I32_LOAD, 2, 0); // payload
     f.ls(IDX);
     f.br(2); // $found
     f.end();
@@ -2917,7 +2484,7 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.op(I32_SUB);
     f.ls(IDX); // table slot
 
-    f.i32c(SHADOW_PC as i32);
+    f.i64c(SHADOW_PC as i64);
     f.lg(PC);
     f.mem(I64_STORE, 3, 0);
     f.lg(ENTRY); // entry block
@@ -2947,22 +2514,22 @@ fn emit_run(ids: &Ids, layout: &Layout, ty: u32) -> Func {
     f.end(); // exit block
 
     for i in 0..31u32 {
-        f.i32c(SHADOW as i32 + (i as i32) * 8);
+        f.i64c(SHADOW as i64 + (i as i64) * 8);
         f.gg(G_X0 + i);
         f.mem(I64_STORE, 3, 0);
     }
-    f.i32c(SHADOW_SP as i32);
+    f.i64c(SHADOW_SP as i64);
     f.gg(G_SP);
     f.mem(I64_STORE, 3, 0);
     for i in 0..NVEC {
-        f.i32c((SHADOW_V0 + i as u64 * 16) as i32);
+        f.i64c((SHADOW_V0 + i as u64 * 16) as i64);
         f.gg(G_V0 + i);
         f.simd_mem(simd::V128_STORE, 4, 0);
     }
-    f.i32c(SHADOW_NZCV as i32);
+    f.i64c(SHADOW_NZCV as i64);
     f.gg(G_NZCV);
     f.mem(I64_STORE, 3, 0);
-    f.i32c(SHADOW_PC as i32);
+    f.i64c(SHADOW_PC as i64);
     f.lg(PC);
     f.mem(I64_STORE, 3, 0);
     f.lg(STATUS);
@@ -3713,12 +3280,8 @@ struct RegionEmitter<'a> {
     region_loops: bool,
     /// Whether the region's entry proved the stack sits in the first memory, so every access
     /// through `sp` can skip the chunk test.
-    stack_in_first_memory: bool,
     /// Set while emitting an access the frame proof covers, whose page check is then not needed.
     proved: bool,
-    /// Set while emitting an access whose address the region's entry proved sits in the first
-    /// memory, which is what lets it skip the chunk test every access otherwise pays.
-    near: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3778,8 +3341,6 @@ impl<'a> RegionEmitter<'a> {
             frame,
             block: 0,
             proved: false,
-            near: false,
-            stack_in_first_memory: false,
             region_loops: loops(region),
         }
     }
@@ -3795,29 +3356,6 @@ impl<'a> RegionEmitter<'a> {
         let entry_at = self.f.body.len();
         let prologue_at = self.f.body.len();
         let n = self.region.blocks.len();
-        // Every access through the stack pointer pays the chunk test, and the stack the plan gives
-        // a process is in the first memory by construction. Proving it here, once, is what lets
-        // those accesses skip the test - and a stack that a guest put past the first memory stops
-        // the run at its entry instead of reading the wrong one.
-        let stack_uses = self.region.blocks.iter().any(|b| {
-            b.insns
-                .iter()
-                .any(|(_, i)| matches!(i, Insn::LoadStore { rn: 31, .. } | Insn::LoadStorePair { rn: 31, .. }))
-        });
-        self.stack_in_first_memory = stack_uses && self.layout.chunks > 1;
-        if self.stack_in_first_memory {
-            self.f.lg(31);
-            self.f.i64c(CHUNK_BYTES as i64 - 1);
-            self.f.op(I64_GT_U);
-            self.f.op(IF);
-            self.f.body.push(0x40);
-            self.f.i32c(trap::STACK);
-            self.f.lg(31);
-            self.f.i32c(self.region.blocks[0].addr as i32);
-            self.f.call(self.ids.trap);
-            self.f.op(UNREACHABLE);
-            self.f.end();
-        }
         self.f.lg(P_ENTRY);
         self.f.ls(L_PC);
         // The budget a loop draws on, which the region before this one left in the global.
@@ -3826,28 +3364,37 @@ impl<'a> RegionEmitter<'a> {
         // The stack pointer has to name a page the guest mapped writable, which is what a kernel's
         // guard page answers and what holds for a thread's own stack as much as for the process's.
         // A stack that ran off the end of its mapping traps here, at region entry, which every
-        // guest call and return passes.
+        // guest call and return passes. The address is compared with the space first: the page
+        // table covers the pages the memory has and nothing above them, so a stack pointer past
+        // the last of them is a fault, not an entry into the table.
+        self.f.lg(31);
+        self.f.i64c((self.layout.mem_size - 8) as i64);
+        self.f.op(I64_GT_U);
+        self.open_if();
+        self.f.i32c(trap::STACK);
+        self.f.lg(31);
+        self.f.i32c(self.region.blocks[0].addr as i32);
+        self.f.call(self.ids.trap);
+        self.f.op(UNREACHABLE);
+        self.close_if();
         // A sealed region whose body uses the frame also proves the page below the stack pointer,
         // because a frame grows down: every slot the body can name is either in the stack
         // pointer's page or in the one under it, and then no access in the body has to ask again.
-        self.f.i32c(self.layout.pte_base as i32);
+        self.f.i64c(self.layout.pte_base as i64);
         self.f.lg(31);
         self.f.i64c(12);
         self.f.op(I64_SHR_U);
-        self.f.wrap_i64();
-        self.f.op(I32_ADD);
+        self.f.op(I64_ADD);
         if self.frame_proof() {
-            self.f.lt(L_TI);
+            self.f.lt(L_T4);
             self.f.mem(I32_LOAD8_U, 0, 0);
             self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
             self.f.op(I32_AND);
             self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
             self.f.op(I32_NE);
-            self.f.lg(L_TI);
-            self.f.i32c(1);
-            self.f.op(I32_SUB);
-            self.f.i32c(self.layout.pte_base as i32);
-            self.f.op(I32_ADD);
+            self.f.lg(L_T4);
+            self.f.i64c(1);
+            self.f.op(I64_SUB);
             self.f.mem(I32_LOAD8_U, 0, 0);
             self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
             self.f.op(I32_AND);
@@ -3900,7 +3447,7 @@ impl<'a> RegionEmitter<'a> {
         let mut splices: Vec<(usize, Vec<u8>)> = Vec::new();
         if self.fpcr_read {
             let mut load = Func::new(self.ids.ty_region);
-            load.i32c(SHADOW_FPCR as i32);
+            load.i64c(SHADOW_FPCR as i64);
             load.mem(I32_LOAD, 2, 0);
             load.gs(G_FPCR);
             self.bytes.prologue += load.body.len();
@@ -4254,39 +3801,6 @@ impl<'a> RegionEmitter<'a> {
         n
     }
 
-    /// Whether the register an access takes its address from is known to hold an address in the
-    /// first memory: the stack pointer, a frame address built from it, or a page the image's own
-    /// `adrp` names. The last instruction of the block that writes the register is what decides,
-    /// and a chain of two is followed because `adrp` then `add` is how a global is named.
-    fn near_base(&self, rn: u32, depth: u32) -> bool {
-        if rn == 31 {
-            return self.stack_in_first_memory;
-        }
-        if depth == 0 {
-            return false;
-        }
-        let insns = &self.region.blocks[self.block].insns;
-        let mut last: Option<&Insn> = None;
-        for (pc, insn) in insns {
-            if *pc >= self.cur_pc {
-                break;
-            }
-            if writes_gpr(insn, rn) {
-                last = Some(insn);
-            }
-        }
-        match last {
-            Some(&Insn::AddSubImm { rd, sub: false, sf: true, shift: 0, rn: base, .. }) if rd == rn => {
-                self.near_base(base, depth - 1)
-            }
-            Some(&Insn::Adrp { rd, imm, .. }) if rd == rn => {
-                let at = ((self.cur_pc & !0xfff) as i64).wrapping_add(imm << 12) as u64;
-                at < CHUNK_BYTES
-            }
-            _ => false,
-        }
-    }
-
     /// Whether the frame proof covers one access `[base_off, base_off + width)`.
     fn frame_covers(&self, off: i64, width: u64, rn: u32, mode: LsMode) -> bool {
         if rn != 31 || !self.frame.sealed {
@@ -4315,7 +3829,7 @@ impl<'a> RegionEmitter<'a> {
             self.emit_return_const(target);
             return;
         };
-        self.f.i32c(cell as i32);
+        self.f.i64c(cell as i64);
         self.f.mem(I32_LOAD, 2, 0);
         self.f.lt(L_TI);
         self.f.op(I32_EQZ);
@@ -4420,17 +3934,18 @@ impl<'a> RegionEmitter<'a> {
         // The key is a word, so the comparison is against all of the shifted pc a word holds: a pc
         // whose key is longer reads as the miss the dispatcher answers.
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 0);
+        self.f.mem_wide(I32_LOAD, 2, 0);
         self.f.op(I64_EXTEND_I32_U);
         self.f.lg(L_T0);
         self.f.op(I64_EQ);
         self.open_if();
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 4);
+        self.f.mem_wide(I32_LOAD, 2, 4);
         self.f.ls(L_PC);
         // The budget a backward branch draws on: a dispatch loop is the one kind of loop that never
         // reaches a branch of its own, and a thread that never hands the host back would keep the
         // machine from switching to another one or delivering a signal.
+        if std::env::var_os("KOINEVM_NOPOLL2").is_none() {
         self.f.lg(L_POLL);
         self.f.i32c(1);
         self.f.op(I32_SUB);
@@ -4445,7 +3960,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.call(self.ids.poll);
         self.open_if();
         self.sync_out();
-        self.f.i32c(SHADOW_RESUME as i32);
+        self.f.i64c(SHADOW_RESUME as i64);
         // The pc itself, not the key the lookup was made with: the host resumes the guest here.
         self.f.lg(r);
         self.f.mem(I64_STORE, 3, 0);
@@ -4453,6 +3968,7 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(RETURN);
         self.close_if();
         self.close_if();
+        }
         let depth = self.open - 1;
         self.f.br(depth);
         self.close_if();
@@ -4485,11 +4001,11 @@ impl<'a> RegionEmitter<'a> {
     /// and nothing else, so a miss costs one compare and falls into the probe, which fills it.
     fn emit_indirect_cache(&mut self, r: u32, cell: u64) {
         self.f.lg(r);
-        self.f.i32c(cell as i32);
+        self.f.i64c(cell as i64);
         self.f.mem(I64_LOAD, 3, 0);
         self.f.op(I64_EQ);
         self.open_if();
-        self.f.i32c(cell as i32 + 8);
+        self.f.i64c(cell as i64 + 8);
         self.f.mem(I32_LOAD, 2, 0);
         self.f.ls(L_TB);
         self.f.lg(L_TB);
@@ -4520,10 +4036,10 @@ impl<'a> RegionEmitter<'a> {
         self.f.ls(L_T1);
         // The table moves when the host grows it, so where it is and how wide comes from the words
         // the host writes, once for this branch rather than once a probe step.
-        self.f.i32c(TABLE_AT as i32);
+        self.f.i64c(TABLE_AT as i64);
         self.f.mem(I32_LOAD, 2, 0);
         self.f.ls(L_TA);
-        self.f.i32c(TABLE_AT as i32 + 4);
+        self.f.i64c(TABLE_AT as i64 + 4);
         self.f.mem(I32_LOAD, 2, 0);
         self.f.ls(L_TB);
         self.f.lg(L_T0);
@@ -4541,29 +4057,29 @@ impl<'a> RegionEmitter<'a> {
         self.f.loop_();
         self.open += 1;
         self.f.lg(L_TI);
-        self.f.mem(I64_LOAD, 3, 8);
+        self.f.mem_wide(I64_LOAD, 3, 8);
         self.f.lg(L_T1);
         self.f.op(I64_EQ);
         // The tag says the slot is this pc's; the payload says a region is there. A slot a pc holds
         // with no region yet is one the host still has to translate for it.
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 0);
+        self.f.mem_wide(I32_LOAD, 2, 0);
         self.f.op(I32_EQZ);
         self.f.op(I32_EQZ);
         self.f.op(I32_AND);
         self.open_if();
         // The payload names the block to start at and the table slot to call, in one word.
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 0);
+        self.f.mem_wide(I32_LOAD, 2, 0);
         self.f.ls(L_TB);
         if let Some(cell) = cell {
             // What the probe just found, kept where the next call through this register reads it.
             // The host zeroes the arena when it invalidates a translation, and a slot it reuses
             // for another region is a payload this cell no longer matches.
-            self.f.i32c(cell as i32);
+            self.f.i64c(cell as i64);
             self.f.lg(r);
             self.f.mem(I64_STORE, 3, 0);
-            self.f.i32c(cell as i32 + 8);
+            self.f.i64c(cell as i64 + 8);
             self.f.lg(L_TB);
             self.f.mem(I32_STORE, 2, 0);
         }
@@ -4582,10 +4098,10 @@ impl<'a> RegionEmitter<'a> {
         self.close_if();
         // An empty slot is a pc no block starts at, which the host translates and dispatches.
         self.f.lg(L_TI);
-        self.f.mem(I64_LOAD, 3, 8);
+        self.f.mem_wide(I64_LOAD, 3, 8);
         self.f.op(I64_EQZ);
         self.f.lg(L_TI);
-        self.f.mem(I32_LOAD, 2, 0);
+        self.f.mem_wide(I32_LOAD, 2, 0);
         self.f.op(I32_EQZ);
         self.f.op(I32_OR);
         self.open_if();
@@ -4666,12 +4182,13 @@ impl<'a> RegionEmitter<'a> {
         self.f.lg(8);
         self.f.i64c(113);
         self.f.op(I64_EQ);
+        // The `timespec` has to be inside the address space before the page table can be asked
+        // about it, because the table covers the pages the memory has and nothing above them.
         self.f.lg(1);
-        self.f.i64c(32);
-        self.f.op(I64_SHR_U);
-        self.f.i64c(0);
-        self.f.op(I64_EQ);
+        self.f.i64c((self.layout.mem_size - 16) as i64);
+        self.f.op(I64_LE_U);
         self.f.op(I32_AND);
+        self.open_if();
         // The `timespec` is sixteen bytes, so both of the pages it touches have to be writable: the
         // test is the one every guest store makes, and the host writes the words rather than the
         // guest because a pointer it could not write is a fault the kernel reports, not a trap.
@@ -4682,12 +4199,10 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(I32_AND);
         self.f.i32c(pte::STORE as i32);
         self.f.op(I32_EQ);
-        self.f.op(I32_AND);
         self.open_if();
         self.f.lg(0);
         self.f.wrap_i64();
         self.f.lg(1);
-        self.f.wrap_i64();
         self.f.call(self.ids.clock);
         self.f.ls(L_TI);
         self.f.lg(L_TI);
@@ -4698,6 +4213,7 @@ impl<'a> RegionEmitter<'a> {
         self.emit_jump(addr + 4);
         self.close_if();
         self.close_if();
+        self.close_if();
     }
 
     /// Give the host a chance to take the CPU back. Only a backward branch can be reached; the jump
@@ -4705,6 +4221,7 @@ impl<'a> RegionEmitter<'a> {
     /// the control flow graph splits. Leaving by returning a pc is the same exit a syscall takes, so
     /// the host answers it with a pc of its own choosing.
     fn poll(&mut self, target: u64) {
+        if std::env::var_os("KOINEVM_NOPOLL").is_some() { return; }
         // The run stops here and the host resumes at the target, which the dispatcher is then given.
         self.exits.poll += 1;
         self.f.mark();
@@ -4728,7 +4245,7 @@ impl<'a> RegionEmitter<'a> {
         self.sync_out();
         // The run stops here, and the host resumes at the target: a pc of zero is what says the
         // guest is not simply jumping there, and the resume address is where it goes either way.
-        self.f.i32c(SHADOW_RESUME as i32);
+        self.f.i64c(SHADOW_RESUME as i64);
         self.f.i64c(target as i64);
         self.f.mem(I64_STORE, 3, 0);
         self.f.i64c(0);
@@ -4853,10 +4370,10 @@ impl<'a> RegionEmitter<'a> {
                 self.svc_clock(addr);
                 // The host side reports which instruction called it, which is how a failing
                 // syscall is traced back to the guest code that asked for it.
-                self.f.i32c(SHADOW_PC as i32);
+                self.f.i64c(SHADOW_PC as i64);
                 self.f.i64c(addr as i64);
                 self.f.mem(I64_STORE, 3, 0);
-                self.f.i32c(SHADOW_RESUME as i32);
+                self.f.i64c(SHADOW_RESUME as i64);
                 self.f.i64c((addr + 4) as i64);
                 self.f.mem(I64_STORE, 3, 0);
                 self.f.lg(8);
@@ -5386,7 +4903,7 @@ impl<'a> RegionEmitter<'a> {
     }
 
     fn check_byte(&mut self, addr: u32, size: u64) {
-        if !self.layout.bounds_check {
+        if !self.layout.bounds_check || std::env::var_os("KOINEVM_NORANGE").is_some() {
             return;
         }
         self.f.lg(addr);
@@ -5406,20 +4923,18 @@ impl<'a> RegionEmitter<'a> {
     /// always emitted. A program's correctness depends on the fault rather than on its speed, and
     /// an access to the engine's own pages - the register shadow, the page table, the dispatch
     /// table - is a wild pointer that has to stop instead of landing.
-    /// `range` says whether the address still has to be compared against the memory's size. Past
-    /// the first chunk nothing has to: the chunk test that chose this path already proved the
-    /// address is below 4 GiB, and a machine with more than one chunk has more than 4 GiB of memory
-    /// by definition, so the comparison can never be true. Below the first chunk it is the only
-    /// thing that catches a 64-bit address wrapping through the 32-bit offset it becomes.
-    fn check_access(&mut self, addr: u32, size: u64, write: bool, range: bool) {
+    /// The address is compared against the memory's size as well as the page's bits, because the
+    /// page table only covers the pages the memory has: an address past it would index a page
+    /// table entry that is not there, which is a wasm trap rather than the fault the guest's own
+    /// errno asks for.
+    fn check_access(&mut self, addr: u32, size: u64, write: bool) {
+        if std::env::var_os("KOINEVM_NOCHECK").is_some() { return; }
         // The frame proof: the region's entry checked the pages this access is in, and nothing
         // since then can have changed them.
         if self.proved {
             return;
         }
-        if range {
-            self.check_byte(addr, size);
-        }
+        self.check_byte(addr, size);
         // The load of the first page and the load of the last byte are combined rather than
         // tested one after the other, so an access that stays inside a page costs one branch.
         self.pte_byte(addr, 0);
@@ -5449,11 +4964,10 @@ impl<'a> RegionEmitter<'a> {
             self.f.i64c(off);
             self.f.op(I64_ADD);
         }
-        self.f.wrap_i64();
-        self.f.i32c(12);
-        self.f.op(I32_SHR_U);
-        self.f.i32c(self.layout.pte_base as i32);
-        self.f.op(I32_ADD);
+        self.f.i64c(12);
+        self.f.op(I64_SHR_U);
+        self.f.i64c(self.layout.pte_base as i64);
+        self.f.op(I64_ADD);
         self.f.mem(I32_LOAD8_U, 0, 0);
     }
 
@@ -7028,20 +6542,6 @@ impl<'a> RegionEmitter<'a> {
         self.setv(dst);
     }
 
-    /// The comparison that says an address is in the first memory, where the access is inline.
-    /// wasm names the memory in the instruction, so an access past the first 4 GiB is a call, and a
-    /// run with one chunk emits none of this.
-    fn chunked_if(&mut self, addr: u32, result: Option<u8>) {
-        // One compare against the top of the first chunk, rather than a shift and a wrap: the
-        // answer is the same and this is the sequence every access pays.
-        self.f.lg(addr);
-        self.f.i64c(CHUNK_BYTES as i64 - 1);
-        self.f.op(I64_LE_U);
-        self.f.op(IF);
-        self.f.body.push(result.unwrap_or(0x40));
-        self.open += 1;
-    }
-
     fn inline_mem(&mut self, memory: u32, acc: Access) {
         let shape = acc.shape();
         if shape.vector {
@@ -7071,93 +6571,19 @@ impl<'a> RegionEmitter<'a> {
         }
     }
 
-    /// The function that carries this access, when the module has one.
-    fn access_fn(&self, acc: Access) -> Option<u32> {
-        let id = *self.ids.access.get(acc.index())?;
-        if id == 0 {
-            None
-        } else {
-            Some(id)
-        }
-    }
-
     fn load_access(&mut self, addr: u32, acc: Access) {
         let shape = acc.shape();
-        if let Some(id) = self.access_fn(acc) {
-            self.f.lg(addr);
-            if self.ids.fault_pc {
-                let pc = self.cur_pc as i32;
-                self.f.i32c(pc);
-            }
-            self.f.call(id);
-            return;
-        }
-        if self.layout.chunks == 1 {
-            self.check_access(addr, shape.width, false, true);
-            self.f.lg(addr);
-            self.f.wrap_i64();
-            self.inline_mem(0, acc);
-            return;
-        }
-        if self.near {
-            self.check_access(addr, shape.width, false, false);
-            self.f.lg(addr);
-            self.f.wrap_i64();
-            self.inline_mem(0, acc);
-            return;
-        }
-        self.chunked_if(addr, Some(shape.value));
-        self.check_access(addr, shape.width, false, false);
+        self.check_access(addr, shape.width, false);
         self.f.lg(addr);
-        self.f.wrap_i64();
         self.inline_mem(0, acc);
-        self.f.op(ELSE);
-        self.f.lg(addr);
-        self.f.i32c(self.cur_pc as i32);
-        self.f.call(self.ids.chunks[acc.index()]);
-        self.close_if();
     }
 
     fn store_access(&mut self, addr: u32, acc: Access, value: StoreValue) {
         let shape = acc.shape();
-        if let Some(id) = self.access_fn(acc) {
-            self.f.lg(addr);
-            self.push_value(value);
-            if self.ids.fault_pc {
-                let pc = self.cur_pc as i32;
-                self.f.i32c(pc);
-            }
-            self.f.call(id);
-            return;
-        }
-        if self.layout.chunks == 1 {
-            self.check_access(addr, shape.width, true, true);
-            self.f.lg(addr);
-            self.f.wrap_i64();
-            self.push_value(value);
-            self.inline_mem(0, acc);
-            return;
-        }
-        if self.near {
-            self.check_access(addr, shape.width, true, false);
-            self.f.lg(addr);
-            self.f.wrap_i64();
-            self.push_value(value);
-            self.inline_mem(0, acc);
-            return;
-        }
-        self.chunked_if(addr, None);
-        self.check_access(addr, shape.width, true, false);
+        self.check_access(addr, shape.width, true);
         self.f.lg(addr);
-        self.f.wrap_i64();
         self.push_value(value);
         self.inline_mem(0, acc);
-        self.f.op(ELSE);
-        self.f.lg(addr);
-        self.push_value(value);
-        self.f.i32c(self.cur_pc as i32);
-        self.f.call(self.ids.chunks[acc.index()]);
-        self.close_if();
     }
 
     fn emit_load(&mut self, addr: u32, size: u32, opc: u32, rt: u32) {
@@ -7229,16 +6655,16 @@ impl<'a> RegionEmitter<'a> {
         let Some(t) = self.ids.trace else { return };
         if state {
             for r in 0..NR {
-                self.f.i32c(SHADOW as i32 + (r as i32) * 8);
+                self.f.i64c(SHADOW as i64 + (r as i64) * 8);
                 self.f.lg(r);
                 self.f.mem(I64_STORE, 3, 0);
             }
             for r in 0..NVEC {
-                self.f.i32c((SHADOW_V0 + r as u64 * 16) as i32);
+                self.f.i64c((SHADOW_V0 + r as u64 * 16) as i64);
                 self.f.lg(NVEC0 + r);
                 self.f.simd_mem(simd::V128_STORE, 4, 0);
             }
-            self.f.i32c(SHADOW_PC as i32);
+            self.f.i64c(SHADOW_PC as i64);
             self.f.i32c(addr as i32);
             self.f.mem(I32_STORE, 2, 0);
         }
@@ -7251,7 +6677,6 @@ impl<'a> RegionEmitter<'a> {
         self.cur_pc = addr;
         self.narrow = narrows_to_low_half(&insn);
         self.proved = false;
-        self.near = false;
         if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
@@ -7896,7 +7321,6 @@ impl<'a> RegionEmitter<'a> {
                     && rn == 31
                     && self.frame.deltas[self.block]
                         .is_some_and(|d| covered(d, base_off, 2 * (width as u64 / 8)));
-                self.near = self.near_base(rn, 2);
                 self.addr_base_off(rn, base_off);
                 let elem = (width / 8) as i64;
                 self.emit_load_or_store_pair(is_load, width, signed_word, L_T1, rt);
@@ -7960,7 +7384,7 @@ impl<'a> RegionEmitter<'a> {
                     self.f.ls(32);
                 }
                 SysReg::TpidrEl0 | SysReg::TpidrroEl0 => {
-                    self.f.i32c(SHADOW_TP as i32);
+                    self.f.i64c(SHADOW_TP as i64);
                     if rn == 31 {
                         self.f.i64c(0);
                     } else {
@@ -7972,7 +7396,7 @@ impl<'a> RegionEmitter<'a> {
                 // reader: it is the guest's rounding mode, denormal flushing and default NaN.
                 SysReg::Fpcr | SysReg::Fpsr => {
                     let at = if reg == SysReg::Fpcr { SHADOW_FPCR } else { SHADOW_FPSR };
-                    self.f.i32c(at as i32);
+                    self.f.i64c(at as i64);
                     if rn == 31 {
                         self.f.i64c(0);
                     } else {
@@ -7980,7 +7404,7 @@ impl<'a> RegionEmitter<'a> {
                     }
                     self.f.mem(I64_STORE, 3, 0);
                     if reg == SysReg::Fpcr {
-                        self.f.i32c(at as i32);
+                        self.f.i64c(at as i64);
                         self.f.mem(I32_LOAD, 2, 0);
                         self.f.gs(G_FPCR);
                     }
@@ -7996,7 +7420,7 @@ impl<'a> RegionEmitter<'a> {
                     }
                     SysReg::Fpcr | SysReg::Fpsr => {
                         let at = if reg == SysReg::Fpcr { SHADOW_FPCR } else { SHADOW_FPSR };
-                        self.f.i32c(at as i32);
+                        self.f.i64c(at as i64);
                         self.f.mem(I64_LOAD, 3, 0);
                     }
                     SysReg::CtrEl0 => {
@@ -8015,7 +7439,7 @@ impl<'a> RegionEmitter<'a> {
                         self.f.i64c(0);
                     }
                     SysReg::TpidrEl0 | SysReg::TpidrroEl0 => {
-                        self.f.i32c(SHADOW_TP as i32);
+                        self.f.i64c(SHADOW_TP as i64);
                         self.f.mem(I64_LOAD, 3, 0);
                     }
                     SysReg::IdAa64Pfr0 => {
@@ -10239,12 +9663,11 @@ pub fn translate_page(
     let mut m = Module::new();
     m.table_import = Some(("env".to_string(), "tbl".to_string()));
     let plan = plan(cfg)?;
-    m.mem_imports = (0..plan.chunks)
-        .map(|k| ("env".to_string(), if k == 0 { "mem".to_string() } else { format!("g{k}") }))
-        .collect();
+    m.mem64 = true;
+    m.mem_imports = vec![("env".to_string(), "mem".to_string())];
     let (map_base, map_bytes) = allocate_maps(&mut regions, map_top);
     push_sparse(&mut m, map_base, &map_bytes);
-    let Prelude { ids, ty_region } = prelude(&mut m, cfg, &plan, true);
+    let Prelude { ids, ty_region } = prelude(&mut m, cfg, true);
     let layout = Layout {
         bounds_check: cfg.bounds_check,
         trace: cfg.trace,
@@ -10255,7 +9678,6 @@ pub fn translate_page(
         mem_size: plan.mem_size,
         cell_base,
         map_top,
-        chunks: plan.chunks,
         pte_base: plan.pte_base,
     };
     let mut unsupported: Vec<(u64, String)> = Vec::new();

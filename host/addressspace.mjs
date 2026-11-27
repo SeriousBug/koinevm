@@ -8,9 +8,11 @@
 import fs from "node:fs";
 
 export const PAGE = 4096;
-/// The size of one guest memory. A wasm32 memory holds at most this, so the guest's address space
-/// is a sequence of them and the top bits of an address name the one it is in.
-export const CHUNK = 2 ** 32;
+/// The guest's address space is one wasm memory addressed by the guest's own 64-bit address, so
+/// there is no boundary inside it: every range a guest names is a range of this one buffer. A range
+/// that is "inside one chunk" is every range, which is what an infinite boundary says to the loops
+/// that used to walk the chunks of the space.
+export const CHUNK = Infinity;
 
 export const PTE = {
   /// There is a mapping on the page, whatever it allows: `PROT_NONE` is mapped and nothing else.
@@ -106,11 +108,11 @@ function baseOf(host, lo, off) {
 
 export class AddressSpace {
   constructor(memories, map) {
-    /// The guest's memories, low chunk first. The first also holds the engine's own state, which is
-    /// why everything that is not guest data is written through `memory` and never `memoryOf`.
+    /// The guest's memory, which also holds the engine's own state: it is why everything that is not
+    /// guest data is written through `memory` and never `memoryOf`.
     this.memories = memories;
     this.memory = memories[0];
-    this.chunks = memories.length;
+    this.chunks = 1;
     this.pteBase = map.pte_base;
     this.brkBase = map.heap_base;
     this.brkLimit = map.heap_limit;
@@ -119,11 +121,9 @@ export class AddressSpace {
     this.arenaHi = map.stack_floor;
     this.stackFloor = map.stack_floor;
     this.stackTop = map.stack_top;
-    // Everything from mmap_base to the page table is available for mmap, and every chunk above the
-    // first is all of it: the stack and the page table live at the top of the first, so a mapping
-    // never has to cross into another memory.
+    // Everything from mmap_base to the page table is available for mmap: the stack and the page
+    // table live at the top of the space.
     this.free = [{ lo: map.mmap_base, hi: map.pte_base }];
-    for (let k = 1; k < this.chunks; k++) this.free.push({ lo: k * CHUNK, hi: (k + 1) * CHUNK });
     /// The mappings a program has made, one entry per `mmap`, which is what `/proc/self/maps` lists:
     /// the free list says what is not taken, and this says what is and with which protection.
     this.regions = [];
@@ -131,10 +131,8 @@ export class AddressSpace {
     /// arena up to the page table, and every chunk above the first. It does not move as things are
     /// mapped, which is what a program sizing itself by the machine asks for.
     this.total = map.pte_base - map.mmap_base + (map.heap_limit - map.heap_base);
-    for (let k = 1; k < this.chunks; k++) this.total += memories[k].buffer.byteLength;
-    // One table for every chunk: a chunk is exactly 2^20 pages, so an address indexes it with
-    // `addr >> 12` and the high bits are already that chunk's part of it.
-    this.ptes = new Uint8Array(this.memory.buffer, this.pteBase, this.chunks << 20);
+    // One byte per 4 KiB page of the address space, so an address indexes it with `addr >> 12`.
+    this.ptes = new Uint8Array(this.memory.buffer, this.pteBase, map.mem_pages * 16);
     /// Per chunk, the first page above every page that has ever been mapped. Nothing above it has
     /// been written, so it is already zero and does not have to be written zero: a reservation of
     /// gigabytes costs the bytes a program touches, not the bytes it names.
@@ -147,17 +145,14 @@ export class AddressSpace {
     /// not swap, so every page a program has mapped is a page that is there. `/proc` calls it
     /// resident.
     this.resident = 0;
-    for (let k = 0; k < this.chunks; k++) {
-      const base = k << 20;
-      for (let p = base + (1 << 20) - 1; p >= base; p--) {
-        if (this.ptes[p] !== 0) {
-          this.mapped[k] = p - base + 1;
-          break;
-        }
+    for (let p = this.ptes.length - 1; p >= 0; p--) {
+      if (this.ptes[p] !== 0) {
+        this.mapped[0] = p + 1;
+        break;
       }
-      for (let p = base; p < base + this.mapped[k]; p++) {
-        if (this.ptes[p] & PTE.MAPPED) this.resident++;
-      }
+    }
+    for (let p = 0; p < this.mapped[0]; p++) {
+      if (this.ptes[p] & PTE.MAPPED) this.resident++;
     }
     // Which file each mapping came from. A jump into one of these is a page this machine has not
     // translated yet, and the file is what it has to translate it from.
@@ -167,16 +162,14 @@ export class AddressSpace {
     this.forget = () => {};
   }
 
-  /// The memory an address is in. Everything a guest can touch lives in one chunk, because a
-  /// chunk is the largest range the address space holds contiguously.
-  memoryOf(addr) {
-    return this.memories[Math.floor(Number(addr) / CHUNK)];
+  /// The memory an address is in: there is one, whatever the address is.
+  memoryOf() {
+    return this.memory;
   }
 
-  /// A view of `len` bytes at `addr`, which has to be inside one chunk.
+  /// A view of `len` bytes at `addr`.
   bytes(addr, len) {
-    const at = Number(addr);
-    return new Uint8Array(this.memoryOf(at).buffer, at % CHUNK, len);
+    return new Uint8Array(this.memory.buffer, Number(addr), len);
   }
 
   /// A copy of the guest's bytes, wherever they are: what a syscall argument is read through.

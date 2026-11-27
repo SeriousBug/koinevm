@@ -26,7 +26,6 @@ process.on("exit", () => {
 });
 /// One helper per access shape, which the image exports and a page module imports: `N_ACCESS` in
 /// src/emit.rs.
-const ACCESS_HELPERS = 23;
 /// x0..x30, sp and nzcv, then v0..v31: `NR` and `NVEC` in src/emit.rs.
 const REG_INT = 33;
 const REG_VEC = 32;
@@ -327,16 +326,7 @@ export class Mach {
     // globals pass between instances but not through JS, which is why they are never read here.
     for (let i = 0; i < REG_INT; i++) env[`x${i}`] = this.instance.exports[`x${i}`];
     for (let i = 0; i < REG_VEC; i++) env[`v${i}`] = this.instance.exports[`v${i}`];
-    this.kernel.space.memories.forEach((memory, k) => {
-      if (k > 0) env[`g${k}`] = memory;
-    });
-    if (this.kernel.space.chunks > 1) {
-      for (let i = 0; i < ACCESS_HELPERS; i++) {
-        const helper = this.instance.exports[`chunk${i}`];
-        if (!helper) throw new Error(`the image exports no chunk${i} helper for a page module`);
-        env[`chunk${i}`] = helper;
-      }
-    }
+    env.mem = this.kernel.space.memory;
     const inst = new WebAssembly.Instance(source.module, { env });
     for (let i = 0; i < source.regions.length; i++) {
       this.table.set(base + i, inst.exports[`r${i}`]);

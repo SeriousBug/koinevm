@@ -161,14 +161,9 @@ export class Session {
     const imports = this.makeImports(proc);
     const instance = new WebAssembly.Instance(proc.module, { env: imports });
     proc.instance = instance;
-    // The guest's address space is one memory per 4 GiB chunk: the first also holds the engine's
-    // own state, and everything here that is not about guest data works on that one.
+    // The guest's address space is one memory, addressed by the guest's own 64-bit address. It also
+    // holds the engine's own state, and everything here that is not about guest data works on it.
     proc.memories = [instance.exports.mem];
-    for (let k = 1; ; k++) {
-      const next = instance.exports[`g${k}`];
-      if (!next) break;
-      proc.memories.push(next);
-    }
     proc.memory = proc.memories[0];
     proc.imports = imports;
     proc.kernel = new Kernel(proc.memories, proc.meta, {
@@ -1000,19 +995,18 @@ export class Session {
   /// child's own copy of the table has to say is there.
   copyMemory(from, to) {
     const pteBase = from.meta.pte_base;
-    const chunks = from.kernel.space.chunks;
     // The control block and the page table, and nothing of the arena between them: the table sits
-    // below the stack, with three gigabytes of a program's own memory in front of it.
+    // below the stack, with a program's own memory in front of it.
     const control = new Uint8Array(from.memory.buffer, 0, ENGINE_HI);
     new Uint8Array(to.memory.buffer, 0, control.length).set(control);
-    const table = new Uint8Array(from.memory.buffer, pteBase, chunks << 20);
+    const table = new Uint8Array(from.memory.buffer, pteBase, from.meta.mem_pages * 16);
     new Uint8Array(to.memory.buffer, pteBase, table.length).set(table);
     to.kernel.space.mapped = from.kernel.space.mapped.slice();
     to.kernel.space.touched = from.kernel.space.touched.slice();
     const ptes = table;
     const mapped = from.kernel.space.mapped;
-    for (let chunk = 0; chunk < chunks; chunk++) {
-      const base = chunk << 20;
+    for (let chunk = 0; chunk < 1; chunk++) {
+      const base = 0;
       const last = base + mapped[chunk];
       const memory = from.kernel.space.memories[chunk];
       const into = to.kernel.space.memories[chunk];
