@@ -233,10 +233,12 @@ pub fn block_starts(region: &Region) -> BTreeSet<u64> {
 pub struct Frame {
     pub sealed: bool,
     pub deltas: Vec<Option<i64>>,
-    /// The window around an entry stack pointer the guard proves, in bytes on each side: one page
-    /// below and one above, which is what three page-table bytes cover whatever the stack pointer's
-    /// offset inside its own page is.
-    pub window: i64,
+    /// The window around an entry stack pointer the guard proves: the byte of the page holding it
+    /// and the byte of the page below, which together hold everything from one page under the
+    /// stack pointer up to it. Where in its own page the stack pointer sits is not known here, so
+    /// the window cannot reach above it at all.
+    pub below: i64,
+    pub above: i64,
     /// The smallest and largest frame a block can be entered with, which is where an access has to
     /// be proved from: the dispatcher can enter any block of a region, and each entry proves the
     /// window around its own stack pointer.
@@ -314,7 +316,7 @@ impl Frame {
         let complete = known.len() == (0..n).filter(|&i| touched[i]).count();
         let lowest = known.iter().copied().min().unwrap_or(0);
         let highest = known.iter().copied().max().unwrap_or(0);
-        Frame { sealed, deltas: enter, window: 4096, lowest, highest, provable: complete }
+        Frame { sealed, deltas: enter, below: 4096, above: 1, lowest, highest, provable: complete }
     }
 }
 

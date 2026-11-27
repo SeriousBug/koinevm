@@ -1590,7 +1590,7 @@ fn covered(frame: &crate::ir::Frame, delta: i64, off: i64, width: u64) -> bool {
     }
     let lo = delta + off;
     let hi = lo + width as i64;
-    lo - frame.highest >= -frame.window && hi - frame.lowest <= frame.window
+    lo - frame.highest >= -frame.below && hi - frame.lowest <= frame.above
 }
 
 /// How many guest blocks one emitted function may hold. The body of a region nests one wasm block
@@ -3302,7 +3302,6 @@ struct RegionEmitter<'a> {
     /// asking: a stack address is inside it by the guard's own arithmetic, and a page the image's
     /// `adrp` names is an address this translation read out of the guest's own code.
     range_ok: bool,
-    static_page: bool,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -3364,7 +3363,6 @@ impl<'a> RegionEmitter<'a> {
             proved: false,
             sp_at: None,
             range_ok: false,
-            static_page: false,
             region_loops: loops(region),
         }
     }
@@ -3410,31 +3408,25 @@ impl<'a> RegionEmitter<'a> {
         self.f.op(I64_SHR_U);
         self.f.op(I64_ADD);
         if self.frame_proof() {
-            // The access window is one page each way, whatever the stack pointer's offset inside
-            // its own page is, so three page-table bytes have to say the same thing.
+            // The frame the proof covers is the stack pointer's own page and the one below it, so
+            // the guard proves both.
             self.f.lt(L_T4);
             self.f.mem(I32_LOAD8_U, 0, 0);
-            for step in [-1i64, 1] {
-                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-                self.f.op(I32_AND);
-                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-                self.f.op(I32_EQ);
-                self.f.lg(L_T4);
-                self.f.i64c(step);
-                self.f.op(I64_ADD);
-                self.f.mem(I32_LOAD8_U, 0, 0);
-                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-                self.f.op(I32_AND);
-                self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-                self.f.op(I32_EQ);
-                self.f.op(I32_AND);
-            }
+            self.f.i32c(pte::WRITABLE as i32);
+            self.f.op(I32_AND);
+            self.f.lg(L_T4);
+            self.f.i64c(1);
+            self.f.op(I64_SUB);
+            self.f.mem(I32_LOAD8_U, 0, 0);
+            self.f.i32c(pte::WRITABLE as i32);
+            self.f.op(I32_AND);
+            self.f.op(I32_AND);
+            self.f.op(I32_EQZ);
         } else {
             self.f.mem(I32_LOAD8_U, 0, 0);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
+            self.f.i32c(pte::WRITABLE as i32);
             self.f.op(I32_AND);
-            self.f.i32c((pte::LOAD | pte::WRITABLE) as i32);
-            self.f.op(I32_NE);
+            self.f.op(I32_EQZ);
         }
         self.f.op(IF);
         self.f.body.push(0x40);
@@ -5013,15 +5005,11 @@ impl<'a> RegionEmitter<'a> {
         self.f.i64c((self.layout.mem_size - size) as i64);
         self.f.op(I64_GT_U);
         self.open_if();
-        if std::env::var_os("KOINEVM_BARETRAP").is_some() {
-            self.f.op(UNREACHABLE);
-        } else {
-            self.f.i32c(trap::RANGE);
-            self.f.lg(addr);
-            self.f.i32c(self.cur_pc as i32);
-            self.f.call(self.ids.trap);
-            self.f.op(UNREACHABLE);
-        }
+        self.f.i32c(trap::RANGE);
+        self.f.lg(addr);
+        self.f.i32c(self.cur_pc as i32);
+        self.f.call(self.ids.trap);
+        self.f.op(UNREACHABLE);
         self.close_if();
     }
 
@@ -5041,73 +5029,26 @@ impl<'a> RegionEmitter<'a> {
         if self.proved {
             return;
         }
-        if std::env::var_os("KOINEVM_FUSECHECK").is_some() && self.layout.bounds_check {
-            self.check_access_fused(addr, size, write);
-            return;
-        }
-        if std::env::var_os("KOINEVM_TRYSKIP").is_some() && self.static_page {
-            return;
-        }
         if !self.range_ok {
             self.check_byte(addr, size);
         }
-        // The load of the first page and the load of the last byte are combined rather than
-        // tested one after the other, so an access that stays inside a page costs one branch.
+        // The entry of the page the access starts in, and - for an access that can run past it -
+        // the entry of the page its last byte lands in, which is the one after it when it does
+        // and the same one when it does not. Both are asked in one test, so an access inside one
+        // page costs one branch.
         self.pte_byte(addr, 0);
         if size > 1 {
             self.pte_byte(addr, (size - 1) as i64);
             self.f.op(I32_AND);
         }
+        // A mapped page is readable only if its mapping allows it, and writable only if it allows
+        // that, so one bit answers the question the access asks: a read asks for the read bit and
+        // a write for the write bit.
         let need = if write { pte::STORE as i32 } else { pte::LOAD as i32 };
-        self.f.i32c(need);
-        self.f.op(I32_AND);
-        // Every bit of `need` has to be there: a page that is mapped but read-only has one of them.
-        self.f.i32c(need);
-        self.f.op(I32_NE);
-        self.open_if();
-        self.f.i32c(if write { trap::WRITE } else { trap::READ });
-        self.f.lg(addr);
-        self.f.i32c(self.cur_pc as i32);
-        self.f.call(self.ids.trap);
-        self.f.op(UNREACHABLE);
-        self.close_if();
-    }
-
-    /// The bound and the page's bits, answered by one branch instead of two: an address past the
-    /// end of the space has no page entry, and reading page zero's entry instead - which is the
-    /// engine's own control block and never mapped - makes the same test say both.
-    fn check_access_fused(&mut self, addr: u32, size: u64, write: bool) {
-        let need = if write { pte::STORE as i32 } else { pte::LOAD as i32 };
-        let page = |e: &mut Self, off: u64| {
-            e.f.lg(addr);
-            if off != 0 {
-                e.f.i64c(off as i64);
-                e.f.op(I64_ADD);
-            }
-            e.f.i64c(12);
-            e.f.op(I64_SHR_U);
-            e.f.i64c(0);
-            e.f.lg(L_PGN);
-            e.f.op(SELECT);
-            e.f.i64c(e.layout.pte_base as i64);
-            e.f.op(I64_ADD);
-            e.f.mem(I32_LOAD8_U, 0, 0);
-        };
-        self.f.lg(addr);
-        self.f.i64c((self.layout.mem_size - size) as i64);
-        self.f.op(I64_LE_U);
-        self.f.ls(L_PGN);
-        page(self, 0);
-        if size > 1 {
-            page(self, size - 1);
-            self.f.op(I32_AND);
-        }
         self.f.i32c(need);
         self.f.op(I32_AND);
         self.f.i32c(need);
         self.f.op(I32_NE);
-        self.f.lg(L_PGN);
-        self.f.op(I32_AND);
         self.open_if();
         self.f.i32c(if write { trap::WRITE } else { trap::READ });
         self.f.lg(addr);
@@ -6838,7 +6779,6 @@ impl<'a> RegionEmitter<'a> {
         self.narrow = narrows_to_low_half(&insn);
         self.proved = false;
         self.range_ok = false;
-        self.static_page = false;
         if self.layout.trace && (self.layout.trace_from..self.layout.trace_to).contains(&addr) {
             self.emit_trace(addr, true);
         }
@@ -7459,7 +7399,6 @@ impl<'a> RegionEmitter<'a> {
                     LsMode::Unsigned | LsMode::Unscaled | LsMode::PostIndex => self.range_proved(rn, 2),
                     _ => false,
                 };
-                self.static_page = self.adrp_address(rn, 2).is_some();
                 match mode {
                     LsMode::Unsigned | LsMode::Unscaled => self.addr_base_off(rn, offset),
                     LsMode::PreIndex => {
@@ -7495,7 +7434,6 @@ impl<'a> RegionEmitter<'a> {
                 let span = 2 * (width as u64 / 8);
                 self.proved = self.frame_covers(rn, base_off, span);
                 self.range_ok = self.range_proved(rn, 2);
-                self.static_page = self.adrp_address(rn, 2).is_some();
                 self.addr_base_off(rn, base_off);
                 // The two halves are adjacent, so the pair asks the page table once rather than
                 // twice: a pair that crosses a page boundary is answered by the same two bytes,
