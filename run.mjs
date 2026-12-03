@@ -576,7 +576,13 @@ if (process.env.KOINEVM_USAGE) {
     `usage: user ${ms(u.user)} ms, sys ${ms(u.sys)} ms, ` +
       `wall ${ms(Number(elapsed - started))} ms, translation ${ms(Number(elapsed - started) - u.user - u.sys)} ms`,
   );
-  console.error(`  ${mach.misses} page translations`);
+  // A miss's phases are already in milliseconds, from `performance.now`.
+  const spent = (t) => t.toFixed(1);
+  console.error(
+    `  ${mach.misses} page translations: ${spent(mach.phases[0])} ms finding the image, ` +
+      `${spent(mach.phases[1])} ms in the translator, ${spent(mach.phases[2])} ms compiling, ` +
+      `${spent(mach.phases[3])} ms installing`,
+  );
 }
 // Which dispatch slots the run really used, by why each one exists: a translated module carries the
 // reason in the slot's pad word, and `--track-slots` leaves a mark in the ones the dispatcher named.

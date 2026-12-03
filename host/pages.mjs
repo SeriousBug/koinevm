@@ -275,11 +275,11 @@ export class Mach {
     /// translation each: `KOINEVM_CENSUS` prints it, and it is the price of a table that only holds
     /// the pcs its code hands over.
     this.misses = 0;
-    /// What a miss spent, in the order it spends it: the pipe to the translator and its work, the
-    /// engine's compile of the module, the install, and the run that follows it. `KOINEVM_USAGE`
-    /// prints the totals beside the guest's own time, which is the only way to see that a program
-    /// can spend more of its wall clock translating than executing.
-    this.phases = [0, 0, 0, 0, 0];
+    /// What a miss spent, in the order it spends it: finding the image the pc belongs to, waiting for
+    /// the translator, the engine's compile of the module, and the install. `KOINEVM_USAGE` prints
+    /// the totals beside the guest's own time, which is the only way to see that a program can spend
+    /// more of its wall clock translating than executing.
+    this.phases = [0, 0, 0, 0];
     this.links = new Map();
     /// The blocks a page named that have no slot yet, by pc: `[region slot, block]`. The dispatcher
     /// takes one when it asks for the pc, and until then the table holds no word for it. A slot
@@ -631,7 +631,17 @@ export class Mach {
       return this.kernel.usage.run(() => this.instance.exports.run(0n, 0n, 1));
     }
     this.misses += 1;
-    const T = [performance.now()];
+    let mark = performance.now();
+    // A miss spends its time in four places that want different fixes: finding which image the pc
+    // belongs to, waiting for the translator, the engine compiling what came back, and installing
+    // it. `KOINEVM_USAGE` prints the totals.
+    const spent = [0, 0, 0, 0];
+    const phase = (at) => {
+      const now = performance.now();
+      this.phases[at] += now - mark;
+      spent[at] = now - mark;
+      mark = now;
+    };
     const image = this.kernel.space.imageOf(pc);
     const imageBase = image ? image.base : 0;
     const host = image ? image.host : "-";
@@ -639,7 +649,7 @@ export class Mach {
       `${image ? host.split("/").pop() : "generated code"}+0x${(at - imageBase).toString(16)}`;
 
     const key = `${host}:${imageBase}:${pc}`;
-    T.push(performance.now());
+    phase(0);
     // A page the guest wrote to is translated from what it holds now: the file says what the loader
     // put there, and a guest that patches its own code has moved past that. A page with no file
     // behind it is code the guest generated, so every translation of it comes from memory.
@@ -652,12 +662,14 @@ export class Mach {
         : null;
       const answer = await this.translator.page(image ? image.host : null, imageBase, pc, bytes);
       if (!answer.ok) throw new Error(`translating 0x${pc.toString(16)}: ${answer.error}`);
+      phase(1);
       let module;
       try {
         module = new WebAssembly.Module(answer.wasm);
       } catch (e) {
         throw new Error(`the page at ${where(pc)} does not validate: ${e.message}`);
       }
+      phase(2);
       page = {
         module,
         regions: answer.regions,
@@ -690,7 +702,6 @@ export class Mach {
       }
     }
 
-    T.push(performance.now());
     // The slot a page's regions take is a property of the lineage, not of this run: the fork's
     // memory holds dispatch words that name them.
     let base = this.lineage.slotOf.get(key);
@@ -725,15 +736,13 @@ export class Mach {
       }
     }
     this.refreshLinks(page.links);
-    T.push(performance.now());
+    phase(3);
     if (!this.hasDispatch(pc)) {
       throw new Error(`translated 0x${pc.toString(16)} but no block starts there`);
     }
     const out = this.kernel.usage.run(() => this.instance.exports.run(0n, 0n, 1));
-    T.push(performance.now());
-    for (let i = 1; i < T.length; i++) this.phases[i - 1] += T[i] - T[i - 1];
     if (process.env.KOINEVM_TRACE_PAGES)
-      console.error(`  phases ${T.slice(1).map((t, i) => (t - T[i]).toFixed(1)).join(" ")} status ${out}`);
+      console.error(`  phases ${spent.map((t) => t.toFixed(1)).join(" ")} status ${out}`);
     return out;
   }
 }

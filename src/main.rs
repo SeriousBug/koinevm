@@ -465,11 +465,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 std::collections::HashMap::new();
             let stdin = std::io::stdin();
             let mut line = String::new();
+            // `KOINEVM_TRANSLATOR_TIME=1` splits a page answer into the work and the write of it,
+            // which is what says whether a miss is the translation or the pipe.
+            let timing = std::env::var("KOINEVM_TRANSLATOR_TIME").is_ok();
             loop {
                 line.clear();
                 if stdin.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
                     return Ok(());
                 }
+                let started = std::time::Instant::now();
                 let req: Vec<&str> = line.split_whitespace().collect();
                 let mut reply = String::new();
                 // A page answer names the module in a length and then writes its bytes, because hex
@@ -590,14 +594,24 @@ fn run(args: &[String]) -> Result<(), String> {
                                 }
                                 None => {
                                     if !cache.contains_key(&(path.clone(), base)) {
+                                        let t_prep = std::time::Instant::now();
                                         let image = load_image(&path, Some(base))?;
+                                        let loaded = t_prep.elapsed().as_micros();
                                         let site = emit::sites(&[&image]);
+                                        if timing {
+                                            eprintln!(
+                                                "xlat_prep load_us={loaded} sites_us={} {}",
+                                                t_prep.elapsed().as_micros() - loaded,
+                                                path
+                                            );
+                                        }
                                         cache.insert((path.clone(), base), (image, site));
                                     }
                                     let (image, site) = &cache[&(path.clone(), base)];
                                     (emit::translate_page(site, at, &cfg, cell_base, map_top, &done)?, image)
                                 }
                             };
+                            let t_head = std::time::Instant::now();
                             let regions: Vec<String> = res
                                 .regions
                                 .iter()
@@ -637,6 +651,15 @@ fn run(args: &[String]) -> Result<(), String> {
                                 links.join(","),
                                 gaps.join(",")
                             );
+                            if timing {
+                                eprintln!(
+                                    "xlat_head us={} regions={} links={} gaps={}",
+                                    t_head.elapsed().as_micros(),
+                                    regions.len(),
+                                    links.len(),
+                                    gaps.len()
+                                );
+                            }
                             Ok((head, res.wasm))
                         })();
                         match parsed {
@@ -692,6 +715,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 // The host may be gone: a reply that goes into a closed pipe ends this process
                 // quietly, which is what a helper whose owner has exited should do.
+                let work = started.elapsed();
                 let mut out = std::io::stdout();
                 let mut sent = out.write_all(reply.as_bytes()).is_ok() && out.write_all(b"\n").is_ok();
                 if sent && !binary.is_empty() {
@@ -699,6 +723,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 if !sent || out.flush().is_err() {
                     return Ok(());
+                }
+                if timing {
+                    eprintln!(
+                        "xlat work_us={} send_us={}",
+                        work.as_micros(),
+                        started.elapsed().as_micros() - work.as_micros()
+                    );
                 }
             }
         }

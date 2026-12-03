@@ -701,6 +701,7 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
     // read-only data, and a word of that is not an instruction. Literal pools and padding inside a
     // code section decode to Undefined, which is only an error if a translated block reaches it.
     let mut insns: BTreeMap<u64, Insn> = BTreeMap::new();
+    let t_build = std::time::Instant::now();
     for image in images {
         for (lo, hi) in image.instruction_ranges() {
             let mut a = lo;
@@ -710,6 +711,31 @@ pub fn sites<'a>(images: &[&'a Elf]) -> Site {
                 a += 4;
             }
         }
+    }
+    if std::env::var("KOINEVM_TRANSLATOR_TIME").is_ok() {
+        let built = t_build.elapsed();
+        // The decode walked a second time on its own, so the two numbers say how much of building
+        // the map is decoding and how much is the indexing after it. `black_box` is what keeps the
+        // second walk from being dropped: nothing reads what it decodes.
+        let t_decode = std::time::Instant::now();
+        let mut words = 0u64;
+        for image in images {
+            for (lo, hi) in image.instruction_ranges() {
+                let mut a = lo;
+                while a + 4 <= hi {
+                    let Some(w) = image.vaddr_bytes(a, 4) else { break };
+                    std::hint::black_box(decode(u32::from_le_bytes(w.try_into().unwrap())));
+                    words += 1;
+                    a += 4;
+                }
+            }
+        }
+        eprintln!(
+            "sites_build insns={} words={words} build_us={} decode_only_us={}",
+            insns.len(),
+            built.as_micros(),
+            t_decode.elapsed().as_micros()
+        );
     }
 
     // Entry points: the ELF entries, every function symbol in executable code, every direct call
@@ -9942,6 +9968,7 @@ pub fn translate_page(
     let inline = Inliner { insns, sole_ref: &site.sole_ref, pointer_entries, pinned: &site.pinned };
     let mut regions: Vec<Region> = Vec::new();
     let mut claimed: BTreeSet<u64> = BTreeSet::new();
+    let t_discover = std::time::Instant::now();
     for start in starts {
         if regions.iter().any(|r| r.blocks[0].addr == start) {
             continue;
@@ -9958,6 +9985,7 @@ pub fn translate_page(
     if regions.len() >= TABLE_SLOTS_MAX as usize {
         return Err(format!("{} regions in one page exceeds the table", regions.len()));
     }
+    let t_discover_done = std::time::Instant::now();
 
     let mut m = Module::new();
     m.table_import = Some(("env".to_string(), "tbl".to_string()));
@@ -10015,8 +10043,20 @@ pub fn translate_page(
         out_regions.push(PageRegion { entry: region.blocks[0].addr, slots });
     }
     unsupported.sort();
+    let t_encode = std::time::Instant::now();
+    let wasm = m.encode();
+    if std::env::var("KOINEVM_TRANSLATOR_TIME").is_ok() {
+        eprintln!(
+            "xlat_split discover_us={} emit_us={} encode_us={} regions={} bytes={}",
+            (t_discover_done - t_discover).as_micros(),
+            (t_encode - t_discover_done).as_micros(),
+            t_encode.elapsed().as_micros(),
+            regions.len(),
+            wasm.len()
+        );
+    }
     Ok(PageOutput {
-        wasm: m.encode(),
+        wasm,
         regions: out_regions,
         cells: cells_used as u64 * 4,
         links,
