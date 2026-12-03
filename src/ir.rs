@@ -14,7 +14,7 @@
 //! * what an access knows about its own page: whether the address is a stack slot inside a frame
 //!   the region's own entry guard already proved, which is a check the access does not repeat.
 
-use crate::decode::{Insn, LsMode, PairMode};
+use crate::decode::{Insn, LsMode, PairMode, SysReg};
 use crate::emit::Region;
 
 /// Instructions that read the condition flags. `csel` and its family read them, and so does a
@@ -30,6 +30,7 @@ pub fn reads_flags(i: &Insn) -> bool {
             | Insn::AddSubCarry { .. }
             | Insn::FpCondSelect { .. }
             | Insn::FpCondCompare { .. }
+            | Insn::MrsSys { reg: SysReg::Nzcv, .. }
     )
 }
 
@@ -43,6 +44,8 @@ pub fn writes_flags(i: &Insn) -> bool {
         | Insn::AddSubCarry { setflags, .. } => setflags,
         Insn::LogicalImm { opc, .. } | Insn::LogicalReg { opc, .. } => opc == 3,
         Insn::CondCompare { .. } | Insn::FpCompare { .. } | Insn::FpCondCompare { .. } => true,
+        // `msr nzcv, x` puts a word the guest chose in the register, so nothing before it survives.
+        Insn::MsrSys { reg: SysReg::Nzcv, .. } => true,
         _ => false,
     }
 }
@@ -75,11 +78,15 @@ impl Flags {
         for (i, b) in region.blocks.iter().enumerate() {
             let mut written = false;
             for (_, insn) in &b.insns {
+                // An instruction that reads and writes both, which a conditional compare and an
+                // add with carry do, reads the flags it was handed: taking its write first would
+                // make the block look like it answers from its own, and the writer before it dead.
+                if reads_flags(insn) && !written {
+                    read[i] = true;
+                }
                 if writes_flags(insn) {
                     write[i] = true;
                     written = true;
-                } else if reads_flags(insn) && !written {
-                    read[i] = true;
                 }
             }
             // A call out of the region leaves the register undefined, so nothing after it may

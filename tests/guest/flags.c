@@ -132,6 +132,65 @@ static unsigned long classify(unsigned long a, unsigned long b) {
     return r;
 }
 
+/* A block that begins with an instruction which reads the condition flags and writes them back:
+ * `ccmp` tests the word the compare before it left, `adcs` adds the carry out of it, and `mrs x,
+ * nzcv` reads all four. A compare in front of a branch is answered from its own operands, and the
+ * word it would have left is skipped when the region says nothing reads it, so each of these is a
+ * check that the region counted the read. `cmp a, a` leaves a word with Z and C set and the `csel`
+ * keeps that word live, so a region that skips the compare's own hands the reader this one. `lo`
+ * is the condition, because the carry is the flag a zero test cannot stand in for. */
+
+static unsigned long ccmp_after(unsigned long a, unsigned long b) {
+    unsigned long r = 0;
+    __asm__ volatile("cmp %1, %1\n"
+                     " csel %0, %1, %1, eq\n"
+                     " cmp %1, %2\n"
+                     " b.lo 1f\n"
+                     " mov %0, #0\n"
+                     " b 3f\n"
+                     " 1: ccmp %1, #0, #4, ne\n"
+                     " mov %0, #1\n"
+                     " b.ne 3f\n"
+                     " mov %0, #0\n"
+                     " 3:"
+                     : "=&r"(r)
+                     : "r"(a), "r"(b)
+                     : "cc");
+    return r;
+}
+
+static unsigned long adcs_after(unsigned long a, unsigned long b, unsigned long x) {
+    unsigned long r = 0;
+    __asm__ volatile("cmp %1, %1\n"
+                     " csel %0, %1, %1, eq\n"
+                     " cmp %1, %2\n"
+                     " b.lo 1f\n"
+                     " mov %0, #0\n"
+                     " b 2f\n"
+                     " 1: adcs %0, %3, xzr\n"
+                     " 2:"
+                     : "=&r"(r)
+                     : "r"(a), "r"(b), "r"(x)
+                     : "cc");
+    return r;
+}
+
+static unsigned long nzcv_after(unsigned long a, unsigned long b) {
+    unsigned long r = 0;
+    __asm__ volatile("cmp %1, %1\n"
+                     " csel %0, %1, %1, eq\n"
+                     " cmp %1, %2\n"
+                     " b.lo 1f\n"
+                     " mov %0, #0\n"
+                     " b 2f\n"
+                     " 1: mrs %0, nzcv\n"
+                     " 2:"
+                     : "=&r"(r)
+                     : "r"(a), "r"(b)
+                     : "cc");
+    return (r >> 28) & 0xf;
+}
+
 __attribute__((used)) void GUEST_ENTRY(void) {
     unsigned long dst[2];
 
@@ -145,6 +204,9 @@ __attribute__((used)) void GUEST_ENTRY(void) {
         put_hex(cond_matrix(v, inputs[(i + 1) % N]));
         put_hex(sel_family(v, inputs[(i + 1) % N]));
         put_hex(sel_family_w(v, inputs[(i + 1) % N]));
+        put_hex(ccmp_after(v, inputs[(i + 1) % N]));
+        put_hex(adcs_after(v, inputs[(i + 1) % N], 0x100));
+        put_hex(nzcv_after(v, inputs[(i + 1) % N]));
 
         volatile unsigned long a_lo = v;
         volatile unsigned long b_lo = inputs[(i + 3) % N];
